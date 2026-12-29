@@ -59,7 +59,7 @@ if command -v makepkg >/dev/null 2>&1; then
   fi
 else
   # Wails CLI build
-  go run github.com/wailsapp/wails/v2/cmd/wails@v2.17.0 build -s -skipbindings -tags "webkit2_41,with_utls,with_clash_api,with_quic,with_wireguard,with_gvisor" -o neobox
+  go run github.com/wailsapp/wails/v2/cmd/wails@v2.17.7 build -s -skipbindings -tags "webkit2_41,with_utls,with_clash_api,with_quic,with_wireguard,with_gvisor" -o neobox
 fi
 
 # Create standardized linux binary copy

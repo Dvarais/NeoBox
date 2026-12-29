@@ -444,7 +444,7 @@ if (typeof window !== 'undefined') {
           FetchSubscriptionWithInfo: async () => service.SubscriptionFetchResult.createFrom({ links: [] }),
           GenerateQRCodePNG: async () =>
             'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
-          GetAppVersion: async () => '1.9.5',
+          GetAppVersion: async () => '1.9.6',
           GetAutoSelectedNode: async () => ({ node: '', running: false, isAuto: false }),
           GetConnections: async () =>
             service.ConnectionsPayload.createFrom({ running: false, connections: [], total: 0 }),

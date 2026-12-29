@@ -27,11 +27,11 @@ import (
 // currentVersion is the application version. Update this before each release.
 // It lives here rather than inline in CheckUpdates so preparing a release does
 // not depend on remembering to edit a string buried in a function body.
-const currentVersion = "1.9.5"
+const currentVersion = "1.9.6"
 
-// currentCodename is the official build/release code for v1.9.5: "NBX-195-GUARD",
-// representing architectural security hardening, zero-leak routing, and Win32/Linux security parity.
-const currentCodename = "NBX-195-GUARD"
+// currentCodename is the official build/release code for v1.9.6: "NBX-196-CORE",
+// representing sing-box v1.14.12 (CVE-2026-161951), hardened link parsing, and Preact/Vite 8 modernization.
+const currentCodename = "NBX-196-CORE"
 
 // maxUpdateSize caps an installer download. The real installer is a few tens of
 // megabytes; the limit only exists so a hostile or broken server cannot stream

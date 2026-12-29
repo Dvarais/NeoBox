@@ -140,11 +140,11 @@ func TestParseVersion(t *testing.T) {
 
 func TestAppVersionAndCodename(t *testing.T) {
 	s := &AppService{}
-	if got := s.GetAppVersion(); got != "1.9.5" {
-		t.Errorf("GetAppVersion() = %q, want %q", got, "1.9.5")
+	if got := s.GetAppVersion(); got != "1.9.6" {
+		t.Errorf("GetAppVersion() = %q, want %q", got, "1.9.6")
 	}
-	if got := s.getAppCodename(); got != "NBX-195-GUARD" {
-		t.Errorf("getAppCodename() = %q, want %q", got, "NBX-195-GUARD")
+	if got := s.getAppCodename(); got != "NBX-196-CORE" {
+		t.Errorf("getAppCodename() = %q, want %q", got, "NBX-196-CORE")
 	}
 }
 
