@@ -71,7 +71,7 @@ ManifestDPIAware true
 !insertmacro MUI_PAGE_INSTFILES # Installing page.
 
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${PRODUCT_EXECUTABLE}"
-!define MUI_FINISHPAGE_RUN_TEXT "Launch NeoBox"
+!define MUI_FINISHPAGE_RUN_TEXT "$(LaunchApp)"
 !insertmacro MUI_PAGE_FINISH # Finished installation page.
 
 !insertmacro MUI_UNPAGE_INSTFILES # Uinstalling page
@@ -229,10 +229,8 @@ end_uninstall_detection:
     SetOutPath $INSTDIR
 
     !insertmacro wails.files
-    ; Из корня репозитория, а не из build\bin: build/bin целиком в .gitignore,
-    ; и никакой шаг сборки wintun.dll туда не кладёт. На этой машине файл там
-    ; оказался руками когда-то давно, а на чистом клоне makensis падал на
-    ; "could not find file". Отслеживается git'ом ровно одна копия — эта.
+    ; wintun.dll is fetched/verified by build\windows\fetch_wintun.ps1 (SHA-256 checked)
+    ; rather than tracked in git.
     File "..\..\..\wintun.dll"
 
     CreateShortcut "$SMPROGRAMS\${INFO_PRODUCTNAME}.lnk" "$INSTDIR\${PRODUCT_EXECUTABLE}"

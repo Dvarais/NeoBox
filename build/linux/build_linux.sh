@@ -6,10 +6,11 @@ export GOTOOLCHAIN="${GOTOOLCHAIN:-local}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
-# Read version from wails.json or fallback to 1.9.5
-VERSION=$(grep -o '"productVersion": *"[^"]*"' "${ROOT_DIR}/wails.json" 2>/dev/null | cut -d'"' -f4 || echo "1.9.5")
+# Read version from wails.json (fail loudly if missing)
+VERSION=$(grep -o '"productVersion": *"[^"]*"' "${ROOT_DIR}/wails.json" 2>/dev/null | cut -d'"' -f4 || true)
 if [ -z "${VERSION}" ]; then
-  VERSION="1.9.5"
+  echo "ERROR: Could not read productVersion from ${ROOT_DIR}/wails.json" >&2
+  exit 1
 fi
 
 PRIVATE_KEY="${PRIVATE_KEY:-}"
@@ -18,6 +19,10 @@ PRIVATE_KEY="${PRIVATE_KEY:-}"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -k|--key)
+      if [[ $# -lt 2 || -z "${2:-}" ]]; then
+        echo "ERROR: $1 requires a private key or key-file argument." >&2
+        exit 1
+      fi
       PRIVATE_KEY="$2"
       shift 2
       ;;
@@ -54,7 +59,7 @@ if command -v makepkg >/dev/null 2>&1; then
   fi
 else
   # Wails CLI build
-  go run github.com/wailsapp/wails/v2/cmd/wails@v2.16.0 build -s -skipbindings -tags "webkit2_41,with_utls,with_clash_api,with_quic,with_wireguard,with_gvisor" -o neobox
+  go run github.com/wailsapp/wails/v2/cmd/wails@v2.17.0 build -s -skipbindings -tags "webkit2_41,with_utls,with_clash_api,with_quic,with_wireguard,with_gvisor" -o neobox
 fi
 
 # Create standardized linux binary copy
@@ -63,8 +68,14 @@ chmod 755 "${ROOT_DIR}/build/bin/neobox" "${ROOT_DIR}/build/bin/neobox-linux-amd
 
 echo "=== Packaging .deb ==="
 # Build deb inside /tmp to avoid NTFS 777 permission restrictions on WSL mounts
+DEB_DIR=""
+TAR_DIR=""
+cleanup_tmp_dirs() {
+  rm -rf "${DEB_DIR:-}" "${TAR_DIR:-}"
+}
+trap cleanup_tmp_dirs EXIT
+
 DEB_DIR="$(mktemp -d /tmp/neobox-deb-XXXXXX)"
-trap 'rm -rf "${DEB_DIR:-}"' EXIT
 
 mkdir -p "${DEB_DIR}/DEBIAN"
 mkdir -p "${DEB_DIR}/usr/bin"

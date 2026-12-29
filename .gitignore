@@ -3,6 +3,7 @@
 *.exe~
 NeoBox-Go.exe
 NeoBox_Setup_v*.exe
+wintun.dll
 
 # Linux package releases and standalone archives (stored in GitHub Releases, not git tree)
 *.deb
@@ -53,9 +54,8 @@ dev/
 *.pem
 private_key*
 
-# Superpowers, IDEs, and GitHub Workflows
+# Superpowers and IDEs
 docs/superpowers/
-.github/workflows/
 .vscode/
 .idea/
 

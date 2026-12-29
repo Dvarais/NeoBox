@@ -13,8 +13,20 @@ set "_PRIVATE_KEY="
 REM Parse arguments
 :parse_args
 if "%~1"=="" goto :args_done
-if /i "%~1"=="--key" set "_PRIVATE_KEY=%~2" & shift & shift & goto :parse_args
-if /i "%~1"=="-k" set "_PRIVATE_KEY=%~2" & shift & shift & goto :parse_args
+if /i "%~1"=="--key" (
+    if "%~2"=="" goto :missing_key
+    set "_PRIVATE_KEY=%~2"
+    shift
+    shift
+    goto :parse_args
+)
+if /i "%~1"=="-k" (
+    if "%~2"=="" goto :missing_key
+    set "_PRIVATE_KEY=%~2"
+    shift
+    shift
+    goto :parse_args
+)
 shift
 goto :parse_args
 :args_done
@@ -75,13 +87,19 @@ echo ==========================================
 echo [3.5/5] Signing NeoBox.exe...
 echo ==========================================
 go run cmd/sign/main.go -key "%_PRIVATE_KEY%" -file "%_SCRIPT_DIR%build\bin\NeoBox.exe"
-if %ERRORLEVEL% neq 0 goto :sign_failed
+if %ERRORLEVEL% neq 0 goto :missing_key
+echo ERROR: --key / -k requires a private key or key file path. 1>&2
+exit /b 1
+
+:sign_failed
 :skip_sign_exe
 
 echo.
 echo ==========================================
 echo [4/5] Packaging NSIS installer...
 echo ==========================================
+powershell -NoProfile -ExecutionPolicy Bypass -File "%_SCRIPT_DIR%build\windows\fetch_wintun.ps1" -TargetPath "%_SCRIPT_DIR%wintun.dll"
+if %ERRORLEVEL% neq 0 goto :wintun_failed
 if not exist "C:\Program Files (x86)\NSIS\makensis.exe" goto :no_nsis
 
 "C:\Program Files (x86)\NSIS\makensis.exe" /DINFO_PRODUCTVERSION=%_VERSION% /DARG_WAILS_AMD64_BINARY=..\..\bin\NeoBox.exe "%_SCRIPT_DIR%build\windows\installer\project.nsi"
@@ -102,7 +120,11 @@ echo Found setup package: %_SETUP_FILE%
 if not defined _PRIVATE_KEY goto :skip_sign_setup
 echo Signing setup package...
 go run cmd/sign/main.go -key "%_PRIVATE_KEY%" -file "%_SETUP_FILE%"
-if %ERRORLEVEL% neq 0 goto :sign_failed
+if %ERRORLEVEL% neq 0 goto :missing_key
+echo ERROR: --key / -k requires a private key or key file path. 1>&2
+exit /b 1
+
+:sign_failed
 :skip_sign_setup
 
 echo.
@@ -124,6 +146,10 @@ exit /b 1
 echo ERROR: NSIS makensis.exe not found at C:\Program Files ^(x86^)\NSIS\makensis.exe 1>&2
 exit /b 1
 
+:wintun_failed
+echo ERROR: Failed to fetch or verify wintun.dll. 1>&2
+exit /b 1
+
 :nsis_failed
 echo ERROR: NSIS packaging failed. 1>&2
 exit /b 1
@@ -136,6 +162,10 @@ exit /b 1
 echo ERROR: Could not read productVersion from wails.json. 1>&2
 echo        Without it the installer would be named after whatever stale 1>&2
 echo        version sits in build\windows\installer\wails_tools.nsh. 1>&2
+exit /b 1
+
+:missing_key
+echo ERROR: --key / -k requires a private key or key file path. 1>&2
 exit /b 1
 
 :sign_failed

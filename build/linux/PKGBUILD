@@ -27,7 +27,7 @@ build() {
     echo "Building NeoBox with WebKit2GTK 4.1..."
     # Wails CLI <= v2.12 bundles x/tools v0.30, which fails on Go 1.25+ with
     # "package ... without types was imported from". Pin a CLI built with newer x/tools.
-    go run github.com/wailsapp/wails/v2/cmd/wails@v2.16.0 build -tags "webkit2_41,with_utls,with_clash_api,with_quic,with_wireguard,with_gvisor" -o neobox
+    go run github.com/wailsapp/wails/v2/cmd/wails@v2.17.0 build -tags "webkit2_41,with_utls,with_clash_api,with_quic,with_wireguard,with_gvisor" -o neobox
 }
 
 package() {
