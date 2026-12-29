@@ -11,6 +11,14 @@ export type SubscriptionTabId = string | 'all' | 'favorites';
 export let allSubscriptions: Subscription[] = [];
 export let currentActiveSubId: SubscriptionTabId = 'all';
 
+let activeContextMenuCleanup: (() => void) | null = null;
+
+function closeActiveContextMenu(): void {
+  activeContextMenuCleanup?.();
+  activeContextMenuCleanup = null;
+  document.querySelectorAll('.tab-context-menu').forEach((m) => m.remove());
+}
+
 /**
  * Пункт контекстного меню вкладки: иконка плюс подпись.
  *
@@ -50,8 +58,6 @@ export function renderSubTabs(
   const createTab = (id: SubscriptionTabId, name: string): HTMLButtonElement => {
     const btn = document.createElement('button');
     btn.className = `btn-glass ${currentActiveSubId === id ? 'active' : ''}`;
-    btn.style.padding = '6px 15px';
-    btn.style.position = 'relative';
 
     let displayName = id === 'all' ? t.allServersTab : name;
     if (id !== 'all') {
@@ -73,12 +79,10 @@ export function renderSubTabs(
       btn.ondragstart = (e) => {
         e.dataTransfer?.setData('text/plain', id);
         btn.classList.add('dragging');
-        btn.style.opacity = '0.5';
       };
 
       btn.ondragend = () => {
         btn.classList.remove('dragging');
-        btn.style.opacity = '1';
       };
 
       btn.ondragover = (e) => {
@@ -93,33 +97,28 @@ export function renderSubTabs(
           const targetIndex = allSubscriptions.findIndex((s) => s.id === id);
           if (draggedIndex !== -1 && targetIndex !== -1) {
             const [draggedSub] = allSubscriptions.splice(draggedIndex, 1);
-            allSubscriptions.splice(targetIndex, 0, draggedSub);
-            await window.api.saveSubscriptions(allSubscriptions);
-            await reload();
+            if (draggedSub) {
+              allSubscriptions.splice(targetIndex, 0, draggedSub);
+              await window.api.saveSubscriptions(allSubscriptions);
+              await reload();
+            }
           }
         }
       };
 
       btn.oncontextmenu = (e) => {
         e.preventDefault();
-        document.querySelectorAll('.tab-context-menu').forEach((m) => m.remove());
+        closeActiveContextMenu();
 
         const menu = document.createElement('div');
         menu.className = 'tab-context-menu';
-        menu.style.position = 'fixed';
         menu.style.top = `${e.clientY}px`;
         menu.style.left = `${e.clientX}px`;
-        menu.style.background = 'var(--card-bg)';
-        menu.style.border = '1px solid var(--glass-border)';
-        menu.style.borderRadius = '8px';
-        menu.style.padding = '5px';
-        menu.style.zIndex = '1000';
-        menu.style.boxShadow = '0 10px 25px rgb(var(--shadow-rgb) / 0.5)';
 
         const renameItem = styleMenuItem(iconSvg('edit', 13), t.renameItem);
 
         renameItem.onclick = async () => {
-          menu.remove();
+          closeActiveContextMenu();
           const newName = await showPrompt(t.renamePromptTitle, name);
           if (newName && newName.trim() !== '') {
             const sub = allSubscriptions.find((s) => s.id === id);
@@ -135,7 +134,7 @@ export function renderSubTabs(
         deleteItem.classList.add('tab-context-item--danger');
 
         deleteItem.onclick = async () => {
-          menu.remove();
+          closeActiveContextMenu();
           const confirmed = await showConfirm(t.deleteConfirm.replace('{name}', name));
           if (confirmed) {
             allSubscriptions = allSubscriptions.filter((s) => s.id !== id);
@@ -152,7 +151,7 @@ export function renderSubTabs(
         const updateItem = sub?.url ? styleMenuItem(iconSvg('refresh', 13), t.subUpdateNow) : null;
         if (updateItem) {
           updateItem.onclick = async () => {
-            menu.remove();
+            closeActiveContextMenu();
             await window.api.updateSubscriptionNow(id);
             // Бэкенд шлёт 'subscriptions-updated' по завершении, но список в
             // памяти обновляет только перечитывание — на него подписан
@@ -164,7 +163,7 @@ export function renderSubTabs(
         const intervalItem = sub?.url ? styleMenuItem(iconSvg('clock', 13), t.subIntervalItem) : null;
         if (intervalItem) {
           intervalItem.onclick = async () => {
-            menu.remove();
+            closeActiveContextMenu();
             const current = String(sub?.intervalHours || 24);
             const answer = await showPrompt(t.subIntervalPrompt, current);
             if (answer === null) return;
@@ -186,11 +185,28 @@ export function renderSubTabs(
         menu.appendChild(deleteItem);
         document.body.appendChild(menu);
 
-        const closeMenu = () => {
-          menu.remove();
-          document.removeEventListener('click', closeMenu);
+        const onOutsideClick = (ev: MouseEvent) => {
+          if (ev.target instanceof Node && menu.contains(ev.target)) return;
+          closeActiveContextMenu();
         };
-        setTimeout(() => document.addEventListener('click', closeMenu), 10);
+        const onEscape = (ev: KeyboardEvent) => {
+          if (ev.key === 'Escape') closeActiveContextMenu();
+        };
+        const onWindowBlur = () => closeActiveContextMenu();
+
+        const attachTimer = setTimeout(() => {
+          document.addEventListener('click', onOutsideClick);
+          document.addEventListener('keydown', onEscape);
+          window.addEventListener('blur', onWindowBlur);
+        }, 0);
+
+        activeContextMenuCleanup = () => {
+          clearTimeout(attachTimer);
+          menu.remove();
+          document.removeEventListener('click', onOutsideClick);
+          document.removeEventListener('keydown', onEscape);
+          window.removeEventListener('blur', onWindowBlur);
+        };
       };
     }
 

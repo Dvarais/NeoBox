@@ -22,16 +22,53 @@ let showAlertFn: (title: string, message: string, isError: boolean, t: Translati
 let historyCache: HistoryEntry[] = [];
 let isInitialized = false;
 
-const PLAY_ICON_SVG = `
-  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-    <polygon points="6 3 20 12 6 21 6 3" fill="currentColor"/>
-  </svg>`;
+function createYoutubeIconElement(): SVGSVGElement {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('width', '24');
+  svg.setAttribute('height', '24');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('aria-hidden', 'true');
 
-const YOUTUBE_ICON_SVG = `
-  <svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
-    <path d="M21.58 7.18a3.001 3.001 0 0 0-2.12-2.12C17.59 4.5 12 4.5 12 4.5s-5.59 0-7.46.56A3.001 3.001 0 0 0 2.42 7.18 31.248 31.248 0 0 0 1.8 12c0 1.6.2 3.22.62 4.82a3.001 3.001 0 0 0 2.12 2.12c1.87.56 7.46.56 7.46.56s5.59 0 7.46-.56a3.001 3.001 0 0 0 2.12-2.12c.42-1.6.62-3.22.62-4.82a31.248 31.248 0 0 0-.62-4.82z" fill="#FF0000"/>
-    <polygon points="10 9 10 15 15 12" fill="#FFFFFF"/>
-  </svg>`;
+  const path = document.createElementNS(ns, 'path');
+  path.setAttribute(
+    'd',
+    'M21.58 7.18a3.001 3.001 0 0 0-2.12-2.12C17.59 4.5 12 4.5 12 4.5s-5.59 0-7.46.56A3.001 3.001 0 0 0 2.42 7.18 31.248 31.248 0 0 0 1.8 12c0 1.6.2 3.22.62 4.82a3.001 3.001 0 0 0 2.12 2.12c1.87.56 7.46.56 7.46.56s5.59 0 7.46-.56a3.001 3.001 0 0 0 2.12-2.12c.42-1.6.62-3.22.62-4.82a31.248 31.248 0 0 0-.62-4.82z',
+  );
+  path.setAttribute('fill', '#FF0000');
+
+  const polygon = document.createElementNS(ns, 'polygon');
+  polygon.setAttribute('points', '10 9 10 15 15 12');
+  polygon.setAttribute('fill', '#FFFFFF');
+
+  svg.append(path, polygon);
+  return svg;
+}
+
+function parseLegacyHistory(raw: unknown): HistoryEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const entries: HistoryEntry[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) continue;
+    const obj = item as Record<string, unknown>;
+    if (typeof obj['id'] !== 'string' || !obj['id']) continue;
+    entries.push({
+      id: obj['id'],
+      server: typeof obj['server'] === 'string' ? obj['server'] : '',
+      protocol: typeof obj['protocol'] === 'string' ? obj['protocol'] : '',
+      address: typeof obj['address'] === 'string' ? obj['address'] : '',
+      link: typeof obj['link'] === 'string' ? obj['link'] : null,
+      connectedAt: typeof obj['connectedAt'] === 'number' && Number.isFinite(obj['connectedAt']) ? obj['connectedAt'] : 0,
+      disconnectedAt:
+        typeof obj['disconnectedAt'] === 'number' && Number.isFinite(obj['disconnectedAt']) ? obj['disconnectedAt'] : 0,
+      durationSec: typeof obj['durationSec'] === 'number' && Number.isFinite(obj['durationSec']) ? obj['durationSec'] : 0,
+      bytesDown: typeof obj['bytesDown'] === 'number' && Number.isFinite(obj['bytesDown']) ? obj['bytesDown'] : 0,
+      bytesUp: typeof obj['bytesUp'] === 'number' && Number.isFinite(obj['bytesUp']) ? obj['bytesUp'] : 0,
+    });
+  }
+  return entries;
+}
 
 export function loadHistory(): HistoryEntry[] {
   return historyCache;
@@ -69,17 +106,18 @@ export async function initHistory(): Promise<void> {
 
   const legacyRaw = localStorage.getItem(LEGACY_HISTORY_KEY);
   if (legacyRaw !== null) {
-    let legacy: unknown = null;
+    let legacyEntries: HistoryEntry[] = [];
     try {
-      legacy = JSON.parse(legacyRaw);
-    } catch {
-      legacy = null;
+      legacyEntries = parseLegacyHistory(JSON.parse(legacyRaw));
+    } catch (e) {
+      console.warn('Failed to parse legacy history JSON:', e);
+      legacyEntries = [];
     }
 
-    if (historyCache.length === 0 && Array.isArray(legacy) && legacy.length > 0) {
+    if (historyCache.length === 0 && legacyEntries.length > 0) {
       try {
-        if (await window.api.saveHistory(legacy as HistoryEntry[])) {
-          historyCache = legacy as HistoryEntry[];
+        if (await window.api.saveHistory(legacyEntries)) {
+          historyCache = legacyEntries;
           localStorage.removeItem(LEGACY_HISTORY_KEY);
         }
       } catch (e) {
@@ -216,11 +254,11 @@ export function renderHistoryTab(): void {
 
     const playGeneric = document.createElement('span');
     playGeneric.className = 'history-icon-play generic';
-    playGeneric.innerHTML = PLAY_ICON_SVG;
+    playGeneric.innerHTML = iconSvg('play', 18, 2.5);
 
     const playYoutube = document.createElement('span');
     playYoutube.className = 'history-icon-play youtube';
-    playYoutube.innerHTML = YOUTUBE_ICON_SVG;
+    playYoutube.appendChild(createYoutubeIconElement());
 
     icon.appendChild(mark);
     icon.appendChild(playGeneric);
@@ -268,14 +306,14 @@ export function renderHistoryTab(): void {
 
     const downSpan = document.createElement('span');
     downSpan.className = 'history-traffic-badge down';
-    downSpan.innerHTML = `<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>`;
+    downSpan.innerHTML = iconSvg('downloadArrow', 10, 2.5);
     const downText = document.createElement('span');
     downText.textContent = down;
     downSpan.appendChild(downText);
 
     const upSpan = document.createElement('span');
     upSpan.className = 'history-traffic-badge up';
-    upSpan.innerHTML = `<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="17 14 12 9 7 14"/><line x1="12" y1="9" x2="12" y2="21"/></svg>`;
+    upSpan.innerHTML = iconSvg('uploadArrow', 10, 2.5);
     const upText = document.createElement('span');
     upText.textContent = up;
     upSpan.appendChild(upText);
@@ -290,7 +328,7 @@ export function renderHistoryTab(): void {
     delBtn.dataset.deleteId = entry.id;
     delBtn.title = t.historyDeleteTitle;
     delBtn.setAttribute('aria-label', `${t.historyDeleteTitle}: ${serverName}`);
-    delBtn.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6m3 0V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>`;
+    delBtn.innerHTML = iconSvg('trash', 14, 2);
 
     card.appendChild(icon);
     card.appendChild(body);

@@ -1,4 +1,4 @@
-import { el, optionalEl, query, setText, syncCustomSelectLabels } from '../modules/dom';
+import { optionalEl, query, setText, syncCustomSelectLabels } from '../modules/dom';
 import { errorText, trapFocus } from '../modules/ui-utils';
 import { translations, translate } from '../modules/translations';
 import type { Language, Translations } from '../modules/translations';
@@ -91,7 +91,7 @@ export async function openLanSharingModal(): Promise<void> {
         opt.textContent = `${info.name} (${info.ip})`;
         select.appendChild(opt);
       }
-      currentLanIP = lanIPs[0].ip;
+      currentLanIP = lanIPs[0]?.ip ?? '127.0.0.1';
     }
   }
 
@@ -118,7 +118,7 @@ async function updateLanSharingDisplay(): Promise<void> {
     const dataUri = await window.api.generateQRCodePNG(proxyURI);
     if (qrImg) {
       qrImg.src = dataUri;
-      qrImg.alt = `QR Code: ${proxyURI}`;
+      qrImg.alt = translations[getLang()].lanQrAltWithUri.replace('{uri}', proxyURI);
     }
   } catch (err) {
     console.error('Failed to generate QR code:', err);
@@ -149,7 +149,8 @@ export function readMirroredTheme(): ThemeSpec | null {
     const raw = localStorage.getItem(THEME_STORAGE_KEY);
     if (!raw) return null;
     return parseTheme(JSON.parse(raw));
-  } catch {
+  } catch (e) {
+    console.debug('Failed to read mirrored theme from localStorage:', e);
     return null;
   }
 }
@@ -202,9 +203,12 @@ export function setTheme(
 
 function presetPreview(spec: ThemeSpec): { background: string; accent: string } {
   const tokens = deriveTokens(spec);
+  const bgImage = tokens['--bg-image'] ?? 'none';
+  const bgColor = tokens['--bg-color'] ?? '#080909';
+  const accentRgb = tokens['--accent-rgb'] ?? '56 189 248';
   return {
-    background: tokens['--bg-image'] === 'none' ? tokens['--bg-color'] : tokens['--bg-image'],
-    accent: `rgb(${tokens['--accent-rgb']})`,
+    background: bgImage === 'none' ? bgColor : bgImage,
+    accent: `rgb(${accentRgb})`,
   };
 }
 
@@ -251,7 +255,7 @@ function sameTheme(a: ThemeSpec, b: ThemeSpec): boolean {
     a.bg.mode === b.bg.mode &&
     a.bg.angle === b.bg.angle &&
     a.bg.stops.length === b.bg.stops.length &&
-    a.bg.stops.every((stop, i) => hex(stop) === hex(b.bg.stops[i]))
+    a.bg.stops.every((stop, i) => hex(stop) === hex(b.bg.stops[i] ?? ''))
   );
 }
 
@@ -303,7 +307,7 @@ export function renderThemeStops(): void {
     const input = document.createElement('input');
     input.type = 'color';
     input.className = 'color-well';
-    input.value = currentTheme.bg.stops[i];
+    input.value = currentTheme.bg.stops[i] ?? '#080909';
     input.setAttribute('aria-label', translate(t, 'themeStopAria').replace('{n}', String(i + 1)));
     input.oninput = () => {
       const stops = [...currentTheme.bg.stops];
@@ -398,7 +402,7 @@ export async function checkCustomDns(): Promise<void> {
     problem = await window.api.validateDns(value);
   } catch (e) {
     console.error('validateDns failed:', e);
-    hint.textContent = errorText(e) || 'DNS validation error';
+    hint.textContent = errorText(e) || t.dnsValidationError;
     hint.classList.add('field-hint--invalid');
     return;
   }
@@ -438,7 +442,7 @@ export function applySettingsLanguage(t: Translations): void {
   setText('lanCopyLinkBtnText', t.lanCopyLink);
   setText('lanManualGuideTitle', t.lanManualGuideTitle);
   setText('lanManualGuideDesc', t.lanManualGuideDesc);
-  setText('lanSharingCloseBtn', t.closeBtnTitle);
+  setText('lanSharingCloseBtn', t.errorDialogClose);
 
   setText('appearanceTitle', t.appearanceTitle);
   setText('appearanceDesc', t.appearanceDesc);
@@ -574,7 +578,9 @@ export function initSettingsView(options: SettingsViewOptions): void {
     add.onclick = () => {
       const stops = [...currentTheme.bg.stops];
       if (stops.length >= 3) return;
-      stops.push(stops[stops.length - 1]);
+      const lastStop = stops[stops.length - 1];
+      if (!lastStop) return;
+      stops.push(lastStop);
       setTheme({ ...currentTheme, bg: { ...currentTheme.bg, stops } });
     };
   }

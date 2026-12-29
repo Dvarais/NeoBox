@@ -1,4 +1,4 @@
-import { el, optionalEl, query } from './dom';
+import { optionalEl, query } from './dom';
 import { isDialogOpen } from './ui-utils';
 import { translations } from './translations';
 import type { Language, Translations } from './translations';

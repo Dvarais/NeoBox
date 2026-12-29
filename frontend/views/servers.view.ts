@@ -135,9 +135,9 @@ export function updateCards(): void {
 
   const countBadge = optionalEl('serversCountBadge');
   if (countBadge) {
-    const count = serversGrid.children.length;
+    const count = serversGrid.querySelectorAll('.server-card:not(.auto-card)').length;
     countBadge.textContent =
-      count > 0 ? (currentLang === 'RU' ? `${count} серв.` : `${count} servers`) : '';
+      count > 0 ? t.serversCountShort.replace('{n}', String(count)) : '';
   }
 
   const emptyEl = optionalEl('serversEmpty');
@@ -164,9 +164,10 @@ export async function runAutoBestServer(): Promise<void> {
   const uniqueLinks = Array.from(new Set(links));
   if (uniqueLinks.length === 0) return;
 
-  uniqueLinks.forEach((l) => {
+  const BEST_SERVER_TIMEOUT_MS = 3500;
+  const pingPromises = uniqueLinks.map((l) => {
     setPingData(l, 'pinging');
-    window.api.pingServer(l);
+    return window.api.pingServer(l);
   });
   updateCards();
 
@@ -174,73 +175,81 @@ export async function runAutoBestServer(): Promise<void> {
   const originalText = bestServerBtnText ? bestServerBtnText.textContent : '';
   if (bestServerBtnText) bestServerBtnText.textContent = t.bestServerSearching;
 
-  setTimeout(async () => {
+  let timeoutId: ReturnType<typeof setTimeout> | null = null;
+  try {
+    const timeoutPromise = new Promise<void>((resolve) => {
+      timeoutId = setTimeout(resolve, BEST_SERVER_TIMEOUT_MS);
+    });
+    await Promise.race([Promise.allSettled(pingPromises), timeoutPromise]);
+  } finally {
+    if (timeoutId !== null) clearTimeout(timeoutId);
     if (bestServerBtn) bestServerBtn.disabled = false;
     if (bestServerBtnText && originalText) bestServerBtnText.textContent = originalText;
+  }
 
-    let bestLink: string | null = null;
-    let minPing = Infinity;
-    uniqueLinks.forEach((l) => {
-      const ping = pingData[l];
-      if (typeof ping === 'number' && ping > 0 && ping < minPing) {
-        minPing = ping;
-        bestLink = l;
-      }
-    });
-
-    if (bestLink) {
-      const activeLink = getActiveServerLinkFn();
-      const isNewServer = activeLink !== bestLink;
-      const appState = getAppStateFn();
-      const wasActive = appState === 'on' || appState === 'connecting';
-
-      const info = parseBasicInfo(bestLink);
-      const isHttp = (info.type || '').toUpperCase() === 'HTTP' || /^http:\/\//i.test(bestLink);
-      if (isHttp && getAllowInsecureHttpFn && !getAllowInsecureHttpFn()) {
-        const confirmed = await showConfirmFn(t.httpWarningMessage);
-        if (!confirmed) return;
-        await setAllowInsecureHttpFn?.(true);
-      }
-
-      if (wasActive && isNewServer) {
-        const confirmMsg = t.bestServerSwitchConfirm.replace('{name}', info.name);
-        const confirmed = await showConfirmFn(confirmMsg);
-        if (!confirmed) return;
-      } else if (wasActive && !isNewServer) {
-        void showAlertFn(t.alertDialogTitle, t.bestServerAlready, false, t);
-        return;
-      }
-
-      setActiveServerFn(bestLink, info.name, info.type.toUpperCase(), info.address);
-      const serversGrid = optionalEl('serversGrid');
-      if (serversGrid) {
-        updateCardsSelection(serversGrid, bestLink);
-      } else {
-        updateCards();
-      }
-      Promise.resolve(onSaveSettingsFn()).catch((err) =>
-        console.error('Failed to save settings on auto best server:', err),
-      );
-
-      if (wasActive) {
-        if (appState === 'on' && window.api?.switchServer) {
-          try {
-            const res = await window.api.switchServer(bestLink);
-            if (res && res.hotSwitched) {
-              return;
-            }
-          } catch (e) {
-            console.warn('Hot switch failed on best server, falling back to restart:', e);
-          }
-        }
-        restartCoreFn();
-      } else {
-        await startCoreFn(bestLink);
-      }
-    } else {
-      void showAlertFn(t.alertDialogTitle, t.bestServerFailed, false, t);
+  const tNow = translations[getLang()];
+  let bestLink: string | null = null;
+  let minPing = Infinity;
+  uniqueLinks.forEach((l) => {
+    const ping = pingData[l];
+    if (typeof ping === 'number' && ping > 0 && ping < minPing) {
+      minPing = ping;
+      bestLink = l;
     }
-  }, 2000);
+  });
+
+  if (bestLink) {
+    const activeLink = getActiveServerLinkFn();
+    const isNewServer = activeLink !== bestLink;
+    const appState = getAppStateFn();
+    const wasActive = appState === 'on' || appState === 'connecting';
+
+    const info = parseBasicInfo(bestLink);
+    const isHttp = (info.type || '').toUpperCase() === 'HTTP' || /^http:\/\//i.test(bestLink);
+    if (isHttp && getAllowInsecureHttpFn && !getAllowInsecureHttpFn()) {
+      const confirmed = await showConfirmFn(tNow.httpWarningMessage);
+      if (!confirmed) return;
+      await setAllowInsecureHttpFn?.(true);
+    }
+
+    if (wasActive && isNewServer) {
+      const confirmMsg = tNow.bestServerSwitchConfirm.replace('{name}', info.name);
+      const confirmed = await showConfirmFn(confirmMsg);
+      if (!confirmed) return;
+    } else if (wasActive && !isNewServer) {
+      void showAlertFn(tNow.alertDialogTitle, tNow.bestServerAlready, false, tNow);
+      return;
+    }
+
+    setActiveServerFn(bestLink, info.name, info.type.toUpperCase(), info.address);
+    const serversGrid = optionalEl('serversGrid');
+    if (serversGrid) {
+      updateCardsSelection(serversGrid, bestLink);
+    } else {
+      updateCards();
+    }
+    Promise.resolve(onSaveSettingsFn()).catch((err) =>
+      console.error('Failed to save settings on auto best server:', err),
+    );
+
+    if (wasActive) {
+      if (appState === 'on' && window.api?.switchServer) {
+        try {
+          const res = await window.api.switchServer(bestLink);
+          if (res && res.hotSwitched) {
+            return;
+          }
+        } catch (e) {
+          console.warn('Hot switch failed on best server, falling back to restart:', e);
+        }
+      }
+      restartCoreFn();
+    } else {
+      await startCoreFn(bestLink);
+    }
+  } else {
+    void showAlertFn(tNow.alertDialogTitle, tNow.bestServerFailed, false, tNow);
+  }
 }
 
 export function pingAllServers(): void {

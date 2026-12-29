@@ -244,9 +244,10 @@ export function initProfilesView(options: ProfilesViewOptions): void {
 
       const existing = profiles.findIndex((p) => p.name.toLowerCase() === name.toLowerCase());
       const prevProfiles = [...profiles];
-      if (existing !== -1) {
+      const prevProfile = existing !== -1 ? profiles[existing] : undefined;
+      if (prevProfile) {
         if (!(await showConfirm(t.profileOverwriteConfirm.replace('{name}', name)))) return;
-        profile.id = profiles[existing].id;
+        profile.id = prevProfile.id;
         profiles[existing] = profile;
       } else {
         profiles.push(profile);

@@ -1,5 +1,6 @@
 import type { NeoBoxApi } from '../modules/api';
 import type * as WailsRuntime from '../wailsjs/runtime/runtime';
+import type * as AppServiceBindings from '../wailsjs/go/service/AppService';
 
 declare global {
   interface Window {
@@ -12,17 +13,14 @@ declare global {
      * проверкой, как это делает wails-bridge.
      */
     runtime?: Partial<typeof WailsRuntime>;
-  }
 
-  /**
-   * jsQR грузится обычным (не module) тегом script из public/lib и объявляет
-   * себя глобально. Возвращает null, если в кадре кода нет.
-   */
-  function jsQR(
-    data: Uint8ClampedArray,
-    width: number,
-    height: number,
-  ): { data: string } | null;
+    /** Go bindings injected by Wails webview runtime (or dev fallback mock). */
+    go?: {
+      service?: {
+        AppService?: Partial<typeof AppServiceBindings>;
+      };
+    };
+  }
 }
 
 export {};

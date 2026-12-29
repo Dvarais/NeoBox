@@ -1,5 +1,6 @@
 import { optionalEl, setFieldLabel, setText, setTitle } from '../modules/dom';
 import { errorText, trapFocus } from '../modules/ui-utils';
+import { decodeQR } from '../modules/jsqr';
 import { translations } from '../modules/translations';
 import type { Language, Translations } from '../modules/translations';
 import {
@@ -50,8 +51,9 @@ export function syncSubManagePanelBadge(): void {
   const badge = optionalEl('subManageBadge');
   if (badge) {
     const subCount = allSubscriptions.length;
+    const t = translations[getLang()];
     badge.textContent =
-      subCount > 0 ? (getLang() === 'RU' ? `${subCount} подп.` : `${subCount} subs`) : '';
+      subCount > 0 ? t.subsCountShort.replace('{n}', String(subCount)) : '';
   }
   const stored = localStorage.getItem('neobox_sub_panel_collapsed');
   if (stored === null && allSubscriptions.length === 0) {
@@ -101,10 +103,7 @@ export function initSubManagePanel(): void {
 
 export async function loadSubscriptions(): Promise<void> {
   const currentLang = getLang();
-  const subTabsContainer =
-    optionalEl('subscription-tabs') ||
-    optionalEl('subTabsContainer') ||
-    document.querySelector<HTMLElement>('.subscription-tabs');
+  const subTabsContainer = optionalEl('subscription-tabs');
   const subStatusLine = optionalEl('subStatusLine');
 
   await loadSubsBase(() => {
@@ -211,12 +210,10 @@ function scanQrFrame(): void {
       canvasCtx.drawImage(qrVideo, 0, 0, qrCanvas.width, qrCanvas.height);
 
       const imageData = canvasCtx.getImageData(0, 0, qrCanvas.width, qrCanvas.height);
-      if (typeof jsQR !== 'undefined') {
-        const code = jsQR(imageData.data, imageData.width, imageData.height);
-        if (code && code.data) {
-          void handleQrImport(code.data);
-          return;
-        }
+      const codeData = decodeQR(imageData.data, imageData.width, imageData.height);
+      if (codeData) {
+        void handleQrImport(codeData);
+        return;
       }
     }
   }
@@ -226,32 +223,34 @@ function scanQrFrame(): void {
   }
 }
 
+function isRemoteSubscriptionUrl(url: string): boolean {
+  return Boolean(url) && url !== 'clipboard' && url !== 'qrcode' && /^https?:\/\//i.test(url);
+}
+
 async function handleQrImport(link: string): Promise<void> {
   const t = translations[getLang()];
   const trimmed = link.trim();
 
-  // Protocols matched with backend proxySchemes
-  const qrSchemes = [
-    'vless',
-    'vmess',
-    'ss',
-    'trojan',
-    'tuic',
-    'hysteria',
-    'hysteria2',
-    'hy2',
-    'anytls',
-    'socks',
-    'socks5',
-    'wireguard',
-    'wg',
-  ];
+  // Validate proxy links via the shared backend contract (core.IsProxyLink),
+  // which handles all supported schemes including http:// host:port proxies
+  // while rejecting plain http:// subscription URLs like http://example.com/sub.
+  let matchedLinks: string[];
+  try {
+    const res = await window.api.importClipboard(trimmed);
+    matchedLinks = Array.isArray(res) ? res : [];
+  } catch (e) {
+    console.error('importClipboard failed during QR validation:', e);
+    void showAlertFn(t.errorDialogTitle, errorText(e), true, t);
+    return;
+  }
 
-  if (qrSchemes.some((scheme) => trimmed.toLowerCase().startsWith(`${scheme}://`))) {
+  if (matchedLinks.length > 0) {
     let qrSub = allSubscriptions.find((s) => s.url === 'qrcode');
     if (qrSub) {
       const existing = new Set(qrSub.links);
-      existing.add(trimmed);
+      for (const matched of matchedLinks) {
+        existing.add(matched);
+      }
       qrSub.links = Array.from(existing);
     } else {
       const name = t.qrSubName;
@@ -259,7 +258,7 @@ async function handleQrImport(link: string): Promise<void> {
         id: Date.now().toString(),
         name,
         url: 'qrcode',
-        links: [trimmed],
+        links: Array.from(new Set(matchedLinks)),
       };
       allSubscriptions.push(qrSub);
     }
@@ -285,8 +284,8 @@ async function handleQrImport(link: string): Promise<void> {
     let name = trimmed;
     try {
       name = new URL(trimmed).hostname || trimmed;
-    } catch {
-      // Fallback to raw text
+    } catch (e) {
+      console.debug('Could not parse subscription URL hostname:', e);
     }
     await addSubscriptionByUrl(name, trimmed);
     return;
@@ -318,10 +317,7 @@ export function applySubscriptionsLanguage(t: Translations): void {
   setText('qrModalClose', t.errorDialogClose);
 
   const currentLang = getLang();
-  const subTabsContainer =
-    optionalEl('subscription-tabs') ||
-    optionalEl('subTabsContainer') ||
-    document.querySelector<HTMLElement>('.subscription-tabs');
+  const subTabsContainer = optionalEl('subscription-tabs');
   renderSubTabs(
     subTabsContainer,
     translations,
@@ -382,74 +378,54 @@ export function initSubscriptionsView(options: SubscriptionsViewOptions): void {
   const importClipboardBtn = optionalEl<HTMLButtonElement>('importClipboardBtn');
   if (importClipboardBtn) {
     importClipboardBtn.onclick = () => {
-      window.api.importFromClipboard().catch((err) =>
-        console.error('importFromClipboard failed:', err),
-      );
+      window.api.importFromClipboard().catch((err) => {
+        console.error('importFromClipboard failed:', err);
+        const t = translations[getLang()];
+        void showAlertFn(t.errorDialogTitle, errorText(err) || t.clipboardReadError, true, t);
+      });
     };
   }
 
   const updateSubBtn = optionalEl<HTMLButtonElement>('updateSubBtn');
   if (updateSubBtn) {
     updateSubBtn.onclick = async () => {
+      const targetIds =
+        currentActiveSubId === 'all'
+          ? allSubscriptions.filter((s) => isRemoteSubscriptionUrl(s.url)).map((s) => s.id)
+          : (() => {
+              const sub = allSubscriptions.find((s) => s.id === currentActiveSubId);
+              return sub && isRemoteSubscriptionUrl(sub.url) ? [sub.id] : [];
+            })();
+      if (targetIds.length === 0) return;
+
       const t = translations[getLang()];
       const originalText = updateSubBtn.textContent || '';
+      updateSubBtn.disabled = true;
       updateSubBtn.textContent = t.updateSubBtnBusy;
 
       try {
-        if (currentActiveSubId === 'all') {
-          const failures: string[] = [];
-          const remoteSubs = allSubscriptions.filter(
-            (s) => s.url && s.url !== 'clipboard' && s.url !== 'qrcode' && /^https?:\/\//i.test(s.url),
-          );
-          for (const sub of remoteSubs) {
-            try {
-              const res = await window.api.fetchSubscriptionWithInfo(sub.url);
-              if (res && res.links && res.links.length > 0) {
-                sub.links = res.links;
-                if (res.userInfo) {
-                  sub.userInfo = res.userInfo;
-                }
-                sub.lastError = undefined;
-                sub.updatedAt = Date.now();
-              }
-            } catch (e) {
-              console.error('Failed to update subscription:', sub.name, e);
-              failures.push(`${sub.name}: ${errorText(e)}`);
-            }
-          }
-          await window.api.saveSubscriptions(allSubscriptions);
-          await loadSubscriptions();
-          if (failures.length > 0) {
-            void showAlertFn(t.errorDialogTitle, failures.join('\n\n'), true, t);
-          }
-        } else {
-          const sub = allSubscriptions.find((s) => s.id === currentActiveSubId);
-          if (
-            sub &&
-            sub.url &&
-            sub.url !== 'clipboard' &&
-            sub.url !== 'qrcode' &&
-            /^https?:\/\//i.test(sub.url)
-          ) {
-            try {
-              const res = await window.api.fetchSubscriptionWithInfo(sub.url);
-              if (res && res.links && res.links.length > 0) {
-                sub.links = res.links;
-                if (res.userInfo) {
-                  sub.userInfo = res.userInfo;
-                }
-                sub.lastError = undefined;
-                sub.updatedAt = Date.now();
-                await window.api.saveSubscriptions(allSubscriptions);
-                await loadSubscriptions();
-              }
-            } catch (e) {
-              console.error('Failed to update subscription:', sub.name, e);
-              void showAlertFn(t.errorDialogTitle, errorText(e), true, t);
-            }
+        const failures: string[] = [];
+        for (const id of targetIds) {
+          try {
+            await window.api.updateSubscriptionNow(id);
+          } catch (e) {
+            const subName = allSubscriptions.find((s) => s.id === id)?.name || id;
+            console.error('Failed to update subscription:', subName, e);
+            failures.push(`${subName}: ${errorText(e)}`);
           }
         }
+        await loadSubscriptions();
+        for (const id of targetIds) {
+          const updated = allSubscriptions.find((s) => s.id === id);
+          if (updated?.lastError) {
+            failures.push(`${updated.name}: ${updated.lastError}`);
+          }
+        }
+        if (failures.length > 0) {
+          void showAlertFn(t.errorDialogTitle, failures.join('\n\n'), true, t);
+        }
       } finally {
+        updateSubBtn.disabled = false;
         updateSubBtn.textContent = originalText;
       }
     };
@@ -505,16 +481,11 @@ export function initSubscriptionsView(options: SubscriptionsViewOptions): void {
           ctx.drawImage(img, 0, 0);
 
           const imageData = ctx.getImageData(0, 0, tempCanvas.width, tempCanvas.height);
-          if (typeof jsQR !== 'undefined') {
-            const code = jsQR(imageData.data, imageData.width, imageData.height);
-            if (code && code.data) {
-              await handleQrImport(code.data);
-            } else {
-              void showAlertFn(t.errorDialogTitle, t.qrNoCodeError, true, t);
-            }
+          const codeData = decodeQR(imageData.data, imageData.width, imageData.height);
+          if (codeData) {
+            await handleQrImport(codeData);
           } else {
-            console.error('jsQR is not loaded yet');
-            void showAlertFn(t.errorDialogTitle, 'QR scanner engine is not loaded yet', true, t);
+            void showAlertFn(t.errorDialogTitle, t.qrNoCodeError, true, t);
           }
         };
         img.src = String(event.target?.result ?? '');

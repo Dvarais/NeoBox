@@ -1,4 +1,4 @@
-import { el, optionalEl, escapeHtml, setAria, setText } from '../modules/dom';
+import { optionalEl, escapeHtml, setAria, setText } from '../modules/dom';
 import { iconSvg } from '../modules/icons';
 import { trapFocus } from '../modules/ui-utils';
 import { translations } from '../modules/translations';
@@ -172,10 +172,11 @@ export function upsertCustomRule(rule: CustomRule): 'added' | 'replaced' | 'unch
   const idx = customRules.findIndex((r) => r.type === rule.type && r.value === rule.value);
   let outcome: 'added' | 'replaced' | 'unchanged';
 
-  if (idx >= 0 && customRules[idx].action === rule.action) {
+  const existing = idx >= 0 ? customRules[idx] : undefined;
+  if (existing && existing.action === rule.action) {
     outcome = 'unchanged';
-  } else if (idx >= 0) {
-    customRules[idx].action = rule.action;
+  } else if (existing) {
+    existing.action = rule.action;
     outcome = 'replaced';
   } else {
     customRules.push(rule);
@@ -272,7 +273,22 @@ export function applyRoutingLanguage(t: Translations): void {
   if (splitTunnelingTitle) splitTunnelingTitle.textContent = t.splitTunnelingTitle;
 
   const splitTunnelingDesc = optionalEl('splitTunnelingDesc');
-  if (splitTunnelingDesc) splitTunnelingDesc.innerHTML = t.splitTunnelingDesc.replace('chrome.exe', '<b>chrome.exe</b>');
+  if (splitTunnelingDesc) {
+    splitTunnelingDesc.textContent = '';
+    const marker = 'chrome.exe';
+    const idx = t.splitTunnelingDesc.indexOf(marker);
+    if (idx !== -1) {
+      const bold = document.createElement('b');
+      bold.textContent = marker;
+      splitTunnelingDesc.append(
+        document.createTextNode(t.splitTunnelingDesc.slice(0, idx)),
+        bold,
+        document.createTextNode(t.splitTunnelingDesc.slice(idx + marker.length)),
+      );
+    } else {
+      splitTunnelingDesc.textContent = t.splitTunnelingDesc;
+    }
+  }
 
   document.querySelectorAll<HTMLElement>('.process-tab').forEach((tab) => {
     const mode = tab.dataset.mode;
@@ -472,9 +488,6 @@ function renderProcessList(): void {
 export async function openProcessPicker(): Promise<void> {
   const overlay = optionalEl('processPickerModalOverlay');
   if (!overlay) return;
-
-  const currentLang = getLang();
-  const t = translations[currentLang];
 
   const hiddenMode = optionalEl<HTMLInputElement>('processModeHidden');
   const mode = (hiddenMode?.value ?? 'blacklist') as 'blacklist' | 'whitelist';

@@ -16,7 +16,7 @@ export function showUpdateModal(update: UpdateInfo, t: Translations): Promise<bo
     const progressBar = el('updateProgressBar');
     const actions = el('updateModalActions');
 
-    versionEl.textContent = `v${update.version}`;
+    versionEl.textContent = `v${update.version ?? ''}`;
     changelogEl.textContent = update.body || t.updateNoChangelog;
 
     progressSection.style.display = 'none';
@@ -33,21 +33,42 @@ export function showUpdateModal(update: UpdateInfo, t: Translations): Promise<bo
     confirmBtn.disabled = false;
     confirmBtn.textContent = t.updateModalConfirm;
 
-    overlay.style.display = 'flex';
-    const release = trapFocus(overlay, cancelBtn, () => cancelBtn.click());
+    const cleanupEvents: Array<() => void> = [];
+    const cleanupAllEvents = () => {
+      while (cleanupEvents.length > 0) {
+        const unsub = cleanupEvents.pop();
+        if (unsub) unsub();
+      }
+    };
 
-    cancelBtn.onclick = () => {
+    let closed = false;
+    const handleCancel = () => {
+      if (closed) return;
+      closed = true;
+      cleanupAllEvents();
       overlay.style.display = 'none';
+      cancelBtn.onclick = null;
+      confirmBtn.onclick = null;
       release();
       resolve(false);
     };
 
+    overlay.style.display = 'flex';
+    const release = trapFocus(overlay, cancelBtn, handleCancel);
+    cancelBtn.onclick = handleCancel;
+
     confirmBtn.onclick = async () => {
       if (!update.downloadUrl) {
         if (update.url) window.api.openUpdateLink(update.url);
-        overlay.style.display = 'none';
-        release();
-        resolve(true);
+        if (!closed) {
+          closed = true;
+          cleanupAllEvents();
+          overlay.style.display = 'none';
+          cancelBtn.onclick = null;
+          confirmBtn.onclick = null;
+          release();
+          resolve(true);
+        }
         return;
       }
 
@@ -57,15 +78,15 @@ export function showUpdateModal(update: UpdateInfo, t: Translations): Promise<bo
       progressSection.style.display = 'block';
       overlay.querySelector('.update-modal-content')?.classList.add('downloading');
 
-      const cleanupEvents: Array<() => void> = [];
-
       const onProgress = (percent: number) => {
+        if (closed) return;
         progressBar.style.transform = `scaleX(${percent / 100})`;
         progressPercent.textContent = `${percent}%`;
         progressBar.parentElement?.setAttribute('aria-valuenow', String(percent));
       };
 
       const onComplete = () => {
+        if (closed) return;
         progressBar.style.transform = 'scaleX(1)';
         progressPercent.textContent = '100%';
         progressStatus.textContent = t.updateProgressStatusComplete;
@@ -73,15 +94,21 @@ export function showUpdateModal(update: UpdateInfo, t: Translations): Promise<bo
 
         overlay.querySelector('.update-modal-content')?.classList.remove('downloading');
         progressBar.parentElement?.setAttribute('aria-valuenow', '100');
-        cleanupEvents.forEach((dereg) => dereg());
+        cleanupAllEvents();
         setTimeout(() => {
-          overlay.style.display = 'none';
-          release();
-          resolve(true);
+          if (!closed) {
+            closed = true;
+            overlay.style.display = 'none';
+            cancelBtn.onclick = null;
+            confirmBtn.onclick = null;
+            release();
+            resolve(true);
+          }
         }, 1500);
       };
 
       const onError = (errMsg: string) => {
+        if (closed) return;
         progressStatus.textContent = `${t.updateProgressStatusError}: ${errMsg}`;
         progressStatus.style.color = 'var(--danger)';
         overlay.querySelector('.update-modal-content')?.classList.remove('downloading');
@@ -90,13 +117,14 @@ export function showUpdateModal(update: UpdateInfo, t: Translations): Promise<bo
         cancelBtn.disabled = false;
         confirmBtn.style.display = 'none';
 
-        cleanupEvents.forEach((dereg) => dereg());
+        cleanupAllEvents();
       };
 
-      const unsubProgress = window.api.onUpdateProgress(onProgress);
-      const unsubComplete = window.api.onUpdateComplete(onComplete);
-      const unsubError = window.api.onUpdateError(onError);
-      cleanupEvents.push(unsubProgress, unsubComplete, unsubError);
+      cleanupEvents.push(
+        window.api.onUpdateProgress(onProgress),
+        window.api.onUpdateComplete(onComplete),
+        window.api.onUpdateError(onError),
+      );
 
       try {
         await window.api.downloadAndInstallUpdate(update.downloadUrl, update.signatureHex || '');

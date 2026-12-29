@@ -96,6 +96,7 @@ function onDialogKeydown(e: KeyboardEvent): void {
 
   const first = items[0];
   const last = items[items.length - 1];
+  if (!first || !last) return;
   const active = document.activeElement as HTMLElement | null;
 
   // Фокус мог оказаться вне диалога (например, после того как элемент, на
@@ -170,48 +171,92 @@ export function trapFocus(
  * Запрос повторяется: сразу после подключения маршрут ещё перестраивается, и
  * первая попытка почти всегда попадает в этот промежуток.
  */
+function abortableDelay(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve(true);
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 export async function fetchIP(
-  currentIpElement: HTMLElement,
+  currentIpElement: HTMLElement | ((text: string) => void),
   t: Translations,
   retryCount = 5,
+  outerSignal?: AbortSignal,
 ): Promise<void> {
-  currentIpElement.textContent = t.ipDetermining;
+  const writeIp =
+    typeof currentIpElement === 'function'
+      ? currentIpElement
+      : (text: string) => {
+          currentIpElement.textContent = text;
+        };
+
+  if (outerSignal?.aborted) return;
+  writeIp(t.ipDetermining);
+
   for (let i = 0; i < retryCount; i++) {
+    if (outerSignal?.aborted) return;
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 5000);
+    const onOuterAbort = () => controller.abort();
+    outerSignal?.addEventListener('abort', onOuterAbort, { once: true });
+
     try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 5000);
+      const res = await fetch('https://api.ipify.org?format=json', {
+        signal: controller.signal,
+        cache: 'no-store',
+      });
 
-      try {
-        const res = await fetch('https://api.ipify.org?format=json', {
-          signal: controller.signal,
-          cache: 'no-store',
-        });
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
 
-        if (!res.ok) {
-          throw new Error(`HTTP ${res.status}`);
+      const data = (await res.json()) as { ip?: string };
+      if (data && data.ip) {
+        if (!outerSignal?.aborted) {
+          writeIp(data.ip);
         }
-
-        const data = (await res.json()) as { ip?: string };
-        if (data && data.ip) {
-          currentIpElement.textContent = data.ip;
-          return;
-        }
-      } finally {
-        clearTimeout(timeoutId);
+        return;
       }
     } catch (e) {
+      if (outerSignal?.aborted) return;
       console.error(`IP fetch attempt ${i + 1} failed:`, e);
       if (i < retryCount - 1) {
-        await new Promise((res) => setTimeout(res, 3000)); // Ждем 3 сек
+        const continued = await abortableDelay(3000, outerSignal);
+        if (!continued) return;
       }
+    } finally {
+      clearTimeout(timeoutId);
+      outerSignal?.removeEventListener('abort', onOuterAbort);
     }
   }
-  currentIpElement.textContent = t.ipError;
+  if (!outerSignal?.aborted) {
+    writeIp(t.ipError);
+  }
+}
+
+let modalChain: Promise<unknown> = Promise.resolve();
+
+function enqueueModal<T>(open: () => Promise<T>): Promise<T> {
+  const queued = modalChain.then(open, open);
+  modalChain = queued.then(
+    () => undefined,
+    () => undefined,
+  );
+  return queued;
 }
 
 /** Спрашивает строку. Резолвится в null, если пользователь отменил. */
 export function showPrompt(title: string, defaultValue = ''): Promise<string | null> {
-  return new Promise((resolve) => {
+  return enqueueModal(() => new Promise<string | null>((resolve) => {
     const overlay = el(MODAL.overlay);
     const titleEl = el(MODAL.title);
     const inputEl = el<HTMLInputElement>(MODAL.input);
@@ -222,10 +267,7 @@ export function showPrompt(title: string, defaultValue = ''): Promise<string | n
     inputEl.value = defaultValue;
     inputEl.style.display = 'block';
 
-    overlay.style.display = 'flex';
-    const release = trapFocus(overlay, inputEl, () => cancelBtn.click());
-    inputEl.select();
-
+    let settled = false;
     const cleanup = () => {
       overlay.style.display = 'none';
       confirmBtn.onclick = null;
@@ -234,27 +276,39 @@ export function showPrompt(title: string, defaultValue = ''): Promise<string | n
       release();
     };
 
-    confirmBtn.onclick = () => {
+    const handleConfirm = () => {
+      if (settled) return;
+      settled = true;
       const val = inputEl.value;
       cleanup();
       resolve(val);
     };
 
-    cancelBtn.onclick = () => {
+    const handleCancel = () => {
+      if (settled) return;
+      settled = true;
       cleanup();
       resolve(null);
     };
 
-    // Enter внутри поля подтверждает — Escape ловится общим обработчиком стека.
+    overlay.style.display = 'flex';
+    const release = trapFocus(overlay, inputEl, handleCancel);
+    inputEl.select();
+
+    confirmBtn.onclick = handleConfirm;
+    cancelBtn.onclick = handleCancel;
     inputEl.onkeydown = (e) => {
-      if (e.key === 'Enter') confirmBtn.click();
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        handleConfirm();
+      }
     };
-  });
+  }));
 }
 
 /** Спрашивает подтверждение. Та же модалка, но поле ввода скрыто. */
 export function showConfirm(message: string): Promise<boolean> {
-  return new Promise((resolve) => {
+  return enqueueModal(() => new Promise<boolean>((resolve) => {
     const overlay = el(MODAL.overlay);
     const titleEl = el(MODAL.title);
     const inputEl = el<HTMLInputElement>(MODAL.input);
@@ -264,16 +318,7 @@ export function showConfirm(message: string): Promise<boolean> {
     titleEl.innerText = message;
     inputEl.style.display = 'none';
 
-    overlay.style.display = 'flex';
-    // Подтверждение разрушающего действия открывалось вообще без клавиатуры:
-    // ни Enter, ни Escape, ни перевода фокуса внутрь. Мышью — единственный
-    // способ было и подтвердить, и отменить.
-    //
-    // Фокус ставится на «Отмену»: у диалога, который спрашивает разрешения
-    // что-то удалить, безопасный вариант должен быть тем, что сработает на
-    // случайный Enter.
-    const release = trapFocus(overlay, cancelBtn, () => cancelBtn.click());
-
+    let settled = false;
     const cleanup = () => {
       overlay.style.display = 'none';
       confirmBtn.onclick = null;
@@ -281,16 +326,26 @@ export function showConfirm(message: string): Promise<boolean> {
       release();
     };
 
-    confirmBtn.onclick = () => {
+    const handleConfirm = () => {
+      if (settled) return;
+      settled = true;
       cleanup();
       resolve(true);
     };
 
-    cancelBtn.onclick = () => {
+    const handleCancel = () => {
+      if (settled) return;
+      settled = true;
       cleanup();
       resolve(false);
     };
-  });
+
+    overlay.style.display = 'flex';
+    const release = trapFocus(overlay, cancelBtn, handleCancel);
+
+    confirmBtn.onclick = handleConfirm;
+    cancelBtn.onclick = handleCancel;
+  }));
 }
 
 /**
@@ -303,7 +358,7 @@ export function showAlert(
   isError = false,
   t: Translations,
 ): Promise<true> {
-  return new Promise((resolve) => {
+  return enqueueModal(() => new Promise<true>((resolve) => {
     const overlay = el('alertOverlay');
     const titleEl = el('alertTitleText');
     const msgEl = el('alertMessageText');
@@ -315,7 +370,6 @@ export function showAlert(
 
     titleEl.innerText = title;
 
-    // Style icon or container according to isError
     const iconContainer = overlay.querySelector('.alert-icon-container');
     if (isError) {
       overlay.classList.add('error-mode');
@@ -325,7 +379,6 @@ export function showAlert(
       if (iconContainer) iconContainer.classList.remove('error');
     }
 
-    // Check if the message is extremely long (like a sing-box initialize error) and put it into the terminal container
     const isLongError =
       isError &&
       (message.length > 80 ||
@@ -343,17 +396,21 @@ export function showAlert(
       termText.innerText = '';
     }
 
-    // Copy to clipboard setup
     if (isError) {
       copyBtn.style.display = 'flex';
       copyBtnText.innerText = t.errorDialogCopy;
       copyBtn.onclick = () => {
-        navigator.clipboard.writeText(message).then(() => {
-          copyBtnText.innerText = t.errorDialogCopied;
-          setTimeout(() => {
-            copyBtnText.innerText = t.errorDialogCopy;
-          }, 1500);
-        });
+        navigator.clipboard
+          .writeText(message)
+          .then(() => {
+            copyBtnText.innerText = t.errorDialogCopied;
+            setTimeout(() => {
+              copyBtnText.innerText = t.errorDialogCopy;
+            }, 1500);
+          })
+          .catch((err) => {
+            console.error('Failed to copy alert message to clipboard:', err);
+          });
       };
     } else {
       copyBtn.style.display = 'none';
@@ -361,9 +418,7 @@ export function showAlert(
     }
 
     confirmBtn.innerText = t.errorDialogClose;
-    overlay.style.display = 'flex';
-    const release = trapFocus(overlay, confirmBtn, () => confirmBtn.click());
-
+    let settled = false;
     const cleanup = () => {
       overlay.style.display = 'none';
       confirmBtn.onclick = null;
@@ -372,21 +427,24 @@ export function showAlert(
       release();
     };
 
-    confirmBtn.onclick = () => {
+    const handleConfirm = () => {
+      if (settled) return;
+      settled = true;
       cleanup();
       resolve(true);
     };
 
-    // Enter закрывает откуда угодно внутри диалога. Обработчик висит на самом
-    // оверлее, а не на document: глобальное document.onkeydown затирало чужие
-    // обработчики и обнулялось при закрытии.
+    overlay.style.display = 'flex';
+    const release = trapFocus(overlay, confirmBtn, handleConfirm);
+    confirmBtn.onclick = handleConfirm;
+
     overlay.onkeydown = (e) => {
       if (e.key === 'Enter') {
         e.preventDefault();
-        confirmBtn.click();
+        handleConfirm();
       }
     };
-  });
+  }));
 }
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';

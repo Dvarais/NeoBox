@@ -1,4 +1,4 @@
-import { el, optionalEl, setText, setAria } from '../modules/dom';
+import { optionalEl, setText, setAria } from '../modules/dom';
 import { iconSvg } from '../modules/icons';
 import { formatBytes, formatConnectionAge } from '../modules/ui-utils';
 import { groupConnections } from '../modules/grouping';
@@ -39,6 +39,7 @@ let connectionsTimer: ReturnType<typeof setInterval> | null = null;
 let connectionsInFlight = false;
 let lastConnectionsSnapshot: ConnectionsSnapshot | null = null;
 let connectionsFlashTimer: ReturnType<typeof setTimeout> | null = null;
+let globalToastTimer: ReturnType<typeof setTimeout> | null = null;
 
 const connectionRowHandles = new Map<string, ConnectionRowHandles>();
 const groupHandles = new Map<string, GroupHandles>();
@@ -68,14 +69,26 @@ function groupRuleTarget(kind: GroupKind, key: string): CustomRule {
 
 export function flashConnectionsStatus(message: string): void {
   const node = optionalEl('connectionsFlash');
-  if (!node) return;
-  node.textContent = message;
-  node.style.display = 'inline';
-  if (connectionsFlashTimer !== null) clearTimeout(connectionsFlashTimer);
-  connectionsFlashTimer = setTimeout(() => {
-    node.style.display = 'none';
-    connectionsFlashTimer = null;
-  }, 2000);
+  if (node && isViewActiveFn()) {
+    node.textContent = message;
+    node.style.display = 'inline';
+    if (connectionsFlashTimer !== null) clearTimeout(connectionsFlashTimer);
+    connectionsFlashTimer = setTimeout(() => {
+      node.style.display = 'none';
+      connectionsFlashTimer = null;
+    }, 2000);
+    return;
+  }
+
+  const toast = optionalEl('globalToast');
+  if (!toast) return;
+  toast.textContent = message;
+  toast.classList.add('visible');
+  if (globalToastTimer !== null) clearTimeout(globalToastTimer);
+  globalToastTimer = setTimeout(() => {
+    toast.classList.remove('visible');
+    globalToastTimer = null;
+  }, 2400);
 }
 
 function applyRule(rule: CustomRule): void {
@@ -155,7 +168,7 @@ function buildGroup(kind: GroupKind, id: string, group: ConnectionGroup): GroupH
   const chevron = document.createElement('span');
   chevron.className = 'conn-group-chevron';
   chevron.setAttribute('aria-hidden', 'true');
-  chevron.innerHTML = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>`;
+  chevron.innerHTML = iconSvg('chevronRight', 12, 2.5);
 
   const keyEl = document.createElement('span');
   keyEl.className = 'conn-group-key';

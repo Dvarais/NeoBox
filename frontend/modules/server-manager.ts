@@ -80,46 +80,82 @@ function getCountryFlag(name: string, address: string): string {
 
 export const AUTO_SERVER_LINK = 'neobox://auto';
 
-export function parseBasicInfo(link: string): ServerInfo {
+const PARSE_CACHE_MAX = 2000;
+const parseInfoCache = new Map<string, ServerInfo>();
+
+function extractHost(raw: string): string {
+  let hostPort = raw;
+  const atIdx = hostPort.lastIndexOf('@');
+  if (atIdx !== -1) hostPort = hostPort.slice(atIdx + 1);
+  const queryIdx = hostPort.indexOf('?');
+  if (queryIdx !== -1) hostPort = hostPort.slice(0, queryIdx);
+  const slashIdx = hostPort.indexOf('/');
+  if (slashIdx !== -1) hostPort = hostPort.slice(0, slashIdx);
+  hostPort = hostPort.trim();
+  if (hostPort.startsWith('[')) {
+    const closeIdx = hostPort.indexOf(']');
+    if (closeIdx !== -1) {
+      return hostPort.slice(0, closeIdx + 1);
+    }
+    return hostPort;
+  }
+  const colonIdx = hostPort.indexOf(':');
+  return colonIdx !== -1 ? hostPort.slice(0, colonIdx) : hostPort;
+}
+
+function unescapeOrKeep(component: string): string {
+  try {
+    return decodeURIComponent(component);
+  } catch {
+    return component;
+  }
+}
+
+function parseBasicInfoUncached(link: string): ServerInfo {
   try {
     let protocol = '';
     let rest = '';
     if (link.includes('://')) {
-      const parts = link.split('://');
-      protocol = parts[0].toLowerCase();
-      rest = parts[1];
+      const sep = link.indexOf('://');
+      protocol = link.slice(0, sep).toLowerCase();
+      rest = link.slice(sep + 3);
     }
 
     let name = '';
     let address = '';
 
     // Handle hash/fragment for name
-    if (rest.includes('#')) {
-      const hashParts = rest.split('#');
-      rest = hashParts[0];
+    const hashIdx = rest.indexOf('#');
+    if (hashIdx !== -1) {
+      const rawName = rest.slice(hashIdx + 1);
+      rest = rest.slice(0, hashIdx);
       try {
-        name = decodeURIComponent(hashParts[1]) || '';
+        name = decodeURIComponent(rawName) || '';
       } catch (e) {
-        name = hashParts[1] || '';
+        name = rawName;
       }
     }
 
     if (protocol === 'neobox' && (rest === 'auto' || rest.startsWith('auto'))) {
       return {
         type: 'Auto',
-        name: name || '⚡ Auto (Best Ping)',
-        address: 'Automatic Selection',
+        name,
+        address: '',
       };
     }
 
     if (protocol === 'vmess') {
       try {
-        const decoded = window.api.decodeBase64(rest);
-        const vmessData = JSON.parse(decoded);
-        name = name || vmessData.ps || '';
-        address = vmessData.add || '';
-      } catch (e) {
-        address = 'vmess-config';
+        const payload = unescapeOrKeep(rest.trim().replace(/\/+$/, '').trim());
+        const decoded = window.api.decodeBase64(payload);
+        const vmessData: unknown = JSON.parse(decoded);
+        if (vmessData && typeof vmessData === 'object') {
+          const data = vmessData as { ps?: unknown; add?: unknown };
+          if (!name && typeof data.ps === 'string') name = data.ps;
+          if (typeof data.add === 'string') address = data.add;
+        }
+      } catch {
+        address = '';
       }
     } else if (protocol === 'ss') {
       try {
@@ -129,19 +165,21 @@ export function parseBasicInfo(link: string): ServerInfo {
         if (!url.username && url.hostname && !url.port) {
           const decoded = window.api.decodeBase64(url.hostname);
           if (decoded.includes('@')) {
-            address = decoded.split('@')[1].split(':')[0];
+            address = extractHost(decoded);
           }
         }
-      } catch (e) {
+      } catch {
         if (rest.includes('@')) {
-          address = rest.split('@')[1].split(':')[0];
+          address = extractHost(rest);
         } else {
           try {
             const decoded = window.api.decodeBase64(rest);
             if (decoded.includes('@')) {
-              address = decoded.split('@')[1].split(':')[0];
+              address = extractHost(decoded);
             }
-          } catch (e2) {}
+          } catch (e2) {
+            console.debug('ShadowSocks base64 decode fallback failed:', e2);
+          }
         }
       }
     } else {
@@ -149,12 +187,8 @@ export function parseBasicInfo(link: string): ServerInfo {
         const url = new URL(link);
         name = name || decodeURIComponent(url.hash.replace('#', '')) || '';
         address = url.hostname || '';
-      } catch (e) {
-        let hostPort = rest;
-        if (hostPort.includes('@')) hostPort = hostPort.split('@')[1];
-        if (hostPort.includes('?')) hostPort = hostPort.split('?')[0];
-        if (hostPort.includes('/')) hostPort = hostPort.split('/')[0];
-        address = hostPort.includes(':') ? hostPort.split(':')[0] : hostPort;
+      } catch {
+        address = extractHost(rest);
       }
     }
 
@@ -168,6 +202,22 @@ export function parseBasicInfo(link: string): ServerInfo {
     // language table, so the caller substitutes a localised label if it needs one.
     return { type: '', name: '', address: '' };
   }
+}
+
+export function parseBasicInfo(link: string): ServerInfo {
+  const cached = parseInfoCache.get(link);
+  if (cached) {
+    parseInfoCache.delete(link);
+    parseInfoCache.set(link, cached);
+    return cached;
+  }
+  const info = Object.freeze(parseBasicInfoUncached(link));
+  if (parseInfoCache.size >= PARSE_CACHE_MAX) {
+    const oldestKey = parseInfoCache.keys().next().value;
+    if (oldestKey !== undefined) parseInfoCache.delete(oldestKey);
+  }
+  parseInfoCache.set(link, info);
+  return info;
 }
 
 /**
@@ -189,19 +239,21 @@ function sortServers(
   sortMode: SortMode,
   pings: Record<string, PingValue>,
 ): string[] {
-  const sorted = [...servers];
   if (sortMode === 'ping') {
-    sorted.sort((a, b) => latencyRank(pings[a]) - latencyRank(pings[b]));
-  } else if (sortMode === 'name') {
-    sorted.sort((a, b) => {
-      const infoA = parseBasicInfo(a);
-      const infoB = parseBasicInfo(b);
-      return (infoA.name || infoA.address).localeCompare(infoB.name || infoB.address);
-    });
-  } else if (sortMode === 'protocol') {
-    sorted.sort((a, b) => parseBasicInfo(a).type.localeCompare(parseBasicInfo(b).type));
+    return [...servers].sort((a, b) => latencyRank(pings[a]) - latencyRank(pings[b]));
   }
-  return sorted;
+  if (sortMode === 'name' || sortMode === 'protocol') {
+    const decorated = servers.map((link) => ({ link, info: parseBasicInfo(link) }));
+    if (sortMode === 'name') {
+      decorated.sort((a, b) =>
+        (a.info.name || a.info.address).localeCompare(b.info.name || b.info.address),
+      );
+    } else {
+      decorated.sort((a, b) => a.info.type.localeCompare(b.info.type));
+    }
+    return decorated.map((item) => item.link);
+  }
+  return [...servers];
 }
 
 // Ячейка задержки каждой отрисованной карточки, по ссылке сервера.
@@ -221,6 +273,13 @@ const pingCells = new Map<string, HTMLElement>();
  * pingDisplay — то, как замер выглядит в карточке. Общий для первой отрисовки и
  * для обновления на месте, иначе они разъедутся.
  */
+export type PingTone = 'good' | 'warn' | 'bad' | 'muted';
+
+export function pingTone(value: PingValue | undefined): PingTone {
+  if (typeof value !== 'number' || value < 0) return 'muted';
+  return value < 150 ? 'good' : value < 400 ? 'warn' : 'bad';
+}
+
 export function pingDisplay(value: PingValue | undefined): { text: string; color: string } {
   if (value === -1) return { text: 'Err', color: 'var(--text-dim)' };
   if (value === 'pinging') return { text: '...', color: 'var(--text-dim)' };
@@ -241,9 +300,9 @@ export function pingDisplay(value: PingValue | undefined): { text: string; color
 export function updateCardPing(link: string, value: PingValue): boolean {
   const cell = pingCells.get(link);
   if (!cell) return false;
-  const { text, color } = pingDisplay(value);
+  const { text } = pingDisplay(value);
   cell.textContent = text;
-  cell.style.color = color;
+  cell.className = `ping ping--${pingTone(value)}`;
   return true;
 }
 
@@ -328,24 +387,23 @@ export function renderCards(
 
     const infoDiv = document.createElement('div');
     const titleH4 = document.createElement('h4');
-    titleH4.style.cssText = 'font-size:var(--fs-body); display:flex; align-items:center; gap:8px; margin:0;';
+    titleH4.className = 'server-card-title';
 
     const protoTag = document.createElement('span');
     protoTag.className = 'protocol-tag';
     protoTag.dataset.proto = 'auto';
-    protoTag.style.flexShrink = '0';
     protoTag.textContent = 'AUTO';
 
     const nameSpan = document.createElement('span');
     nameSpan.className = 'server-name-text';
-    nameSpan.textContent = t.autoBestServerName || '⚡ Auto (Best Ping)';
+    nameSpan.textContent = t.autoBestServerName;
 
     titleH4.appendChild(protoTag);
     titleH4.appendChild(nameSpan);
 
     const addressP = document.createElement('p');
-    addressP.style.cssText = 'font-size:var(--fs-micro); color:var(--text-dim); margin:2px 0 0; font-family:var(--font-mono);';
-    addressP.textContent = t.autoBestServerDesc || 'Automatic lowest-latency node failover';
+    addressP.className = 'server-card-address';
+    addressP.textContent = t.autoBestServerDesc;
 
     infoDiv.appendChild(titleH4);
     infoDiv.appendChild(addressP);
@@ -354,10 +412,9 @@ export function renderCards(
     detailsDiv.appendChild(infoDiv);
 
     const pingDiv = document.createElement('div');
-    pingDiv.className = 'ping';
-    pingDiv.style.color = 'var(--accent-color, #10b981)';
-    pingDiv.textContent = '⚡ URLTest';
-    if (t.pingLabel) pingDiv.setAttribute('aria-label', `${t.pingLabel}: Auto`);
+    pingDiv.className = 'ping ping--auto';
+    pingDiv.textContent = t.autoUrlTestLabel;
+    if (t.pingLabel) pingDiv.setAttribute('aria-label', `${t.pingLabel}: ${t.autoSpeedLabel}`);
 
     autoBtn.appendChild(detailsDiv);
     autoBtn.appendChild(pingDiv);
@@ -365,9 +422,9 @@ export function renderCards(
     autoBtn.addEventListener('click', () => {
       onServerSelect(
         AUTO_SERVER_LINK,
-        t.autoBestServerName || '⚡ Auto (Best Ping)',
+        t.autoBestServerName,
         'AUTO',
-        'Automatic Selection',
+        t.autoSelectionLabel,
       );
     });
 
@@ -392,7 +449,7 @@ export function renderCards(
     mainBtn.className = 'server-card-main';
     if (activeServerLink === link) mainBtn.setAttribute('aria-current', 'true');
 
-    const { text: latency, color: pingColor } = pingDisplay(pings[link]);
+    const { text: latency } = pingDisplay(pings[link]);
 
     const displayName = info.name || info.address || t.proxyFallbackName;
     const displayType = info.type ? info.type.toUpperCase() : 'VPN';
@@ -410,16 +467,11 @@ export function renderCards(
 
     const infoDiv = document.createElement('div');
     const titleH4 = document.createElement('h4');
-    titleH4.style.cssText = 'font-size:var(--fs-body); display:flex; align-items:center; gap:8px; margin:0;';
+    titleH4.className = 'server-card-title';
 
     const protoTag = document.createElement('span');
     protoTag.className = 'protocol-tag';
     protoTag.dataset.proto = displayType.toLowerCase();
-    // Инлайновый стиль здесь раньше перебивал класс .protocol-tag и ставил
-    // белый текст на сплошном акценте — контраст 2.14:1 при кегле 10px. Класс
-    // задаёт акцентный текст на его же полупрозрачной подложке и проходит AA;
-    // оставляем только то, чего в классе нет.
-    protoTag.style.flexShrink = '0';
     protoTag.textContent = displayType;
 
     const nameSpan = document.createElement('span');
@@ -430,7 +482,7 @@ export function renderCards(
     titleH4.appendChild(nameSpan);
 
     const addressP = document.createElement('p');
-    addressP.style.cssText = 'font-size:var(--fs-micro); color:var(--text-dim); margin:2px 0 0; font-family:var(--font-mono);';
+    addressP.className = 'server-card-address';
     addressP.textContent = info.address || t.unknownAddress;
 
     infoDiv.appendChild(titleH4);
@@ -440,8 +492,7 @@ export function renderCards(
     detailsDiv.appendChild(infoDiv);
 
     const pingDiv = document.createElement('div');
-    pingDiv.className = 'ping';
-    pingDiv.style.color = pingColor;
+    pingDiv.className = `ping ping--${pingTone(pings[link])}`;
     pingDiv.textContent = latency;
     // Без подписи «42 мс» читается голосом как одинокое число в конце строки.
     if (t.pingLabel) pingDiv.setAttribute('aria-label', `${t.pingLabel}: ${latency}`);
@@ -452,17 +503,11 @@ export function renderCards(
     starBtn.type = 'button';
     const isFav = favoriteLinks && favoriteLinks.has(link);
     starBtn.className = `server-star ${isFav ? 'starred' : ''}`;
-    // font-size здесь задаёт размер глифа ★/☆, а не кегль текста, поэтому
-    // значение литеральное и в шкалу кеглей не входит — как у .server-icon.
-    starBtn.style.cssText =
-      'background:none; border:none; cursor:pointer; font-size:16px; padding:4px; display:flex; align-items:center; transition:all 0.2s;';
-    starBtn.style.color = isFav ? 'var(--attention)' : 'var(--text-dim)';
     const starLabel = isFav
       ? t.favoriteRemove
       : t.favoriteAdd;
     // Обе звёздочки — литералы без интерполяции, поэтому textContent, а не innerHTML.
     starBtn.textContent = isFav ? '★' : '☆';
-    if (isFav) starBtn.style.color = 'var(--attention)';
     starBtn.title = starLabel;
     // Именем кнопки был сам символ: скринридер произносил «звёздочка», а не
     // действие. Символ теперь декоративен, имя задаёт aria-label, состояние —

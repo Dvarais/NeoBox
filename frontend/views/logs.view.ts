@@ -1,4 +1,4 @@
-import { el, optionalEl, setText, setTitle, setPlaceholder, setAria, escapeHtml } from '../modules/dom';
+import { optionalEl, setText, setTitle, setPlaceholder, setAria, escapeHtml } from '../modules/dom';
 import { translations, translate } from '../modules/translations';
 import type { Language, Translations } from '../modules/translations';
 import { errorText } from '../modules/ui-utils';
@@ -60,9 +60,9 @@ function parseLegacyLogLine(clean: string): {
 
   const match = clean.match(/^([A-Z]+)\[([0-9]+)\]\s+(?:\[([0-9\s.a-zA-Z]+)\]\s+)?(.*)$/);
   if (match) {
-    level = normalizeLevel(match[1]);
+    level = normalizeLevel(match[1] ?? 'INFO');
     contextStr = match[3] || '';
-    messageStr = match[4];
+    messageStr = match[4] ?? clean;
   } else {
     const upper = clean.toUpperCase();
     if (upper.includes('ERROR') || upper.includes('FATAL') || upper.includes('FAILED')) {
@@ -105,10 +105,37 @@ function recomputeFilteredLogs(): void {
   filteredLogs = logsArray.filter(logMatchesFilters);
 }
 
+let topSpacerEl: HTMLDivElement | null = null;
+let rowsHostEl: HTMLDivElement | null = null;
+let bottomSpacerEl: HTMLDivElement | null = null;
+
+function ensureVirtualContainers(host: HTMLElement): {
+  topSpacer: HTMLDivElement;
+  rowsHost: HTMLDivElement;
+  bottomSpacer: HTMLDivElement;
+} {
+  if (!topSpacerEl || !host.contains(topSpacerEl)) {
+    host.textContent = '';
+    topSpacerEl = document.createElement('div');
+    topSpacerEl.className = 'log-virtual-spacer';
+    rowsHostEl = document.createElement('div');
+    rowsHostEl.className = 'log-virtual-rows';
+    bottomSpacerEl = document.createElement('div');
+    bottomSpacerEl.className = 'log-virtual-spacer';
+    host.append(topSpacerEl, rowsHostEl, bottomSpacerEl);
+  }
+  return {
+    topSpacer: topSpacerEl,
+    rowsHost: rowsHostEl!,
+    bottomSpacer: bottomSpacerEl!,
+  };
+}
+
 function updateVirtualViewport(): void {
   const fullLogOutput = optionalEl('fullLogOutput');
   if (!fullLogOutput) return;
 
+  const { topSpacer, rowsHost, bottomSpacer } = ensureVirtualContainers(fullLogOutput);
   const total = filteredLogs.length;
   const clientH = fullLogOutput.clientHeight || 400;
   const scrollTop = fullLogOutput.scrollTop;
@@ -120,14 +147,16 @@ function updateVirtualViewport(): void {
   const topOffset = startIndex * ROW_HEIGHT;
   const bottomOffset = Math.max(0, (total - endIndex) * ROW_HEIGHT);
 
-  let html = `<div style="height:${topOffset}px;pointer-events:none;"></div>`;
+  topSpacer.style.height = `${topOffset}px`;
+  bottomSpacer.style.height = `${bottomOffset}px`;
+
+  let html = '';
   for (let i = startIndex; i < endIndex; i++) {
     const entry = filteredLogs[i];
+    if (!entry) continue;
     html += `<div class="log-line log-${(entry.level || 'info').toLowerCase()}">${formatLogLineFast(entry)}</div>`;
   }
-  html += `<div style="height:${bottomOffset}px;pointer-events:none;"></div>`;
-
-  fullLogOutput.innerHTML = html;
+  rowsHost.innerHTML = html;
 }
 
 export function renderLogs(): void {
@@ -196,6 +225,7 @@ export function addLogEntries(batch: unknown[]): void {
   }
 
   recomputeFilteredLogs();
+  updateLogsEmptyState(filteredLogs.length);
   updateVirtualViewport();
 
   if (isScrolledToBottom) {
@@ -222,7 +252,7 @@ export function applyLogsLanguage(t: Translations): void {
   setText('logsEmpty', t.noSearchResults);
   setAria('fullLogOutput', t.logsTitle);
 
-  const logTabs = optionalEl('logTabs') || document.querySelector('.log-tabs');
+  const logTabs = optionalEl('logTabs');
   if (logTabs) logTabs.setAttribute('aria-label', t.logFilterLabel);
 
   document.querySelectorAll<HTMLElement>('.log-tab').forEach((tab) => {
@@ -306,8 +336,8 @@ export function initLogsView(options: {
       try {
         // NBX-192-SEC: Автоматическое обезличивание логов перед сохранением
         let sanitized = rawLogs;
-        if (window.api && (window.api as unknown as { sanitizeLogText?: (s: string) => Promise<string> }).sanitizeLogText) {
-          sanitized = await (window.api as unknown as { sanitizeLogText: (s: string) => Promise<string> }).sanitizeLogText(rawLogs);
+        if (window.api.sanitizeLogText) {
+          sanitized = await window.api.sanitizeLogText(rawLogs);
         } else {
           sanitized = rawLogs
             .replace(/\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b/g, '[REDACTED-UUID]')
@@ -315,16 +345,17 @@ export function initLogsView(options: {
             .replace(/\b([0-9]{1,3}\.[0-9]{1,3}\.)[0-9]{1,3}\.[0-9]{1,3}(:[0-9]+)?\b/g, (match) => {
               if (match.startsWith('127.0.0.1') || match.startsWith('0.0.0.0')) return match;
               const parts = match.split('.');
-              const portIdx = parts[3].indexOf(':');
-              const port = portIdx !== -1 ? parts[3].slice(portIdx) : '';
-              return `${parts[0]}.${parts[1]}.*.*${port}`;
+              const lastOctet = parts[3] ?? '';
+              const portIdx = lastOctet.indexOf(':');
+              const port = portIdx !== -1 ? lastOctet.slice(portIdx) : '';
+              return `${parts[0] ?? '0'}.${parts[1] ?? '0'}.*.*${port}`;
             });
         }
         const path = await window.api.saveLogs(sanitized);
         if (path) {
           const confirmed = await showConfirmFn(t.logsSavedConfirm.replace('{path}', path));
           if (confirmed) {
-            window.api.openLogsFolder();
+            await window.api.openLogsFolder();
           }
         } else {
           showAlertFn(t.errorDialogTitle, t.logsSaveFailed, true, t);

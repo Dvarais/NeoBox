@@ -282,9 +282,10 @@ function buildPalette(spec: ThemeSpec): Palette {
   const film = hexOr(ramp.surface, '#ffffff');
   const bound = backgroundLuminanceBound(ramp, dark);
 
+  const firstStop = stops[0] ?? hexOr(DEFAULT_THEME.bg.stops[0] ?? '#080909', '#080909');
   const fixedStops = stops.map((stop) => constrainStop(stop, film, bound, dark));
   const bgShift = fixedStops.reduce(
-    (max, fixed, i) => Math.max(max, Math.abs(rgbToHsl(fixed).l - rgbToHsl(stops[i]).l)),
+    (max, fixed, i) => Math.max(max, Math.abs(rgbToHsl(fixed).l - rgbToHsl(stops[i] ?? firstStop).l)),
     0,
   );
 
@@ -358,13 +359,17 @@ export function deriveTokens(spec: ThemeSpec): Record<string, string> {
       ? '#000000'
       : '#ffffff';
 
+  const firstStop = palette.stops[0] ?? { r: 8, g: 9, b: 9 };
+  const midStop = palette.stops[Math.min(1, palette.stops.length - 1)] ?? firstStop;
+  const lastStop = palette.stops[palette.stops.length - 1] ?? firstStop;
+
   const tokens: Record<string, string> = {
     // Фон
     '--bg-image': backgroundImage(spec, palette.stops),
-    '--bg-color': toHex(palette.stops[0]),
-    '--grad-start': toHex(palette.stops[0]),
-    '--grad-mid': toHex(palette.stops[Math.min(1, palette.stops.length - 1)]),
-    '--grad-end': toHex(palette.stops[palette.stops.length - 1]),
+    '--bg-color': toHex(firstStop),
+    '--grad-start': toHex(firstStop),
+    '--grad-mid': toHex(midStop),
+    '--grad-end': toHex(lastStop),
 
     // Примитивы
     '--accent-rgb': toChannels(accent),
@@ -373,7 +378,7 @@ export function deriveTokens(spec: ThemeSpec): Record<string, string> {
     '--danger-rgb': toChannels(signal(SIGNAL_BASE.danger)),
     '--debug-rgb': toChannels(signal(SIGNAL_BASE.debug)),
     '--panel-rgb': toChannels(panel(ramp.panel)),
-    '--bg-rgb': toChannels(palette.stops[0]),
+    '--bg-rgb': toChannels(firstStop),
     '--surface-rgb': toChannels(hexOr(ramp.surface, '#ffffff')),
     '--shadow-rgb': toChannels(hexOr(ramp.shadow, '#000000')),
     '--chip-rgb': toChannels(panel(ramp.chip)),
@@ -437,18 +442,18 @@ export function describeTheme(spec: ThemeSpec): ThemeReport {
 
   const ratio = (hex: string) => contrast(hexOr(hex, '#ffffff'), worst);
   const textContrast = Math.min(
-    ratio(tokens['--text-main']),
-    ratio(tokens['--text-dim']),
-    ratio(tokens['--text-faint']),
+    ratio(tokens['--text-main'] ?? '#ffffff'),
+    ratio(tokens['--text-dim'] ?? '#94a3b8'),
+    ratio(tokens['--text-faint'] ?? '#939fb3'),
   );
   const signalContrast = Math.min(
     ...[
-      tokens['--success-rgb'],
-      tokens['--warning-rgb'],
-      tokens['--danger-rgb'],
-      tokens['--debug-rgb'],
+      tokens['--success-rgb'] ?? '34 197 94',
+      tokens['--warning-rgb'] ?? '250 204 21',
+      tokens['--danger-rgb'] ?? '239 68 68',
+      tokens['--debug-rgb'] ?? '167 139 250',
     ].map((channels) => {
-      const [r, g, b] = channels.split(' ').map(Number);
+      const [r = 0, g = 0, b = 0] = channels.split(' ').map(Number);
       return contrast({ r, g, b }, worst);
     }),
   );
@@ -525,7 +530,7 @@ export function applyTheme(spec: ThemeSpec): void {
   // красит Wails своим цветом фона (main.go задаёт левый стоп). Без этой
   // строки на любой чужой теме по краям окна оставалась бы полоска старого
   // почти чёрного.
-  const edge = parseHex(tokens['--bg-color']);
+  const edge = parseHex(tokens['--bg-color'] ?? '#080909');
   const runtime = window.runtime;
   if (edge && runtime?.WindowSetBackgroundColour) {
     try {

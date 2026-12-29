@@ -84,16 +84,18 @@ export namespace service {
 	    running: boolean;
 	    connections: connectionRow[];
 	    total: number;
-	
+	    error?: string;
+
 	    static createFrom(source: any = {}) {
 	        return new ConnectionsPayload(source);
 	    }
-	
+
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.running = source["running"];
 	        this.connections = this.convertValues(source["connections"], connectionRow);
 	        this.total = source["total"];
+	        this.error = source["error"];
 	    }
 	
 		convertValues(a: any, classs: any, asMap: boolean = false): any {

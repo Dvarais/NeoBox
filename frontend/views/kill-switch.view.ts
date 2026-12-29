@@ -1,4 +1,5 @@
 import { optionalEl, setText } from '../modules/dom';
+import type { KillSwitchState } from '../modules/api';
 import { translations } from '../modules/translations';
 import type { Language, Translations } from '../modules/translations';
 
@@ -20,19 +21,21 @@ export function isKillSwitchArmed(): boolean {
   return killSwitchArmed;
 }
 
-export async function refreshKillSwitchStatus(): Promise<void> {
+export async function refreshKillSwitchStatus(prefetchedState?: KillSwitchState): Promise<void> {
   const box = optionalEl<HTMLInputElement>('killSwitchCheckbox');
   const badge = optionalEl('killSwitchStatusBadge');
   const textEl = optionalEl('killSwitchStatusText');
   if (!box || !badge || !textEl) return;
 
   const t = translations[getLang()];
-  let state = { active: false, stuck: false };
-  try {
-    state = await window.api.getKillSwitchState();
-  } catch (e) {
-    console.error('getKillSwitchState failed:', e);
-    return;
+  let state = prefetchedState ?? { active: false, stuck: false };
+  if (!prefetchedState) {
+    try {
+      state = await window.api.getKillSwitchState();
+    } catch (e) {
+      console.error('getKillSwitchState failed:', e);
+      return;
+    }
   }
 
   badge.className = 'security-status-pill';
@@ -95,17 +98,18 @@ export function updateInterceptionGuidance(): void {
 }
 
 export async function refreshKillSwitchBadge(): Promise<void> {
-  void refreshKillSwitchStatus();
-  const badge = optionalEl('killSwitchBadge');
-  if (!badge) return;
-
-  let state = { active: false, stuck: false };
+  let state: KillSwitchState = { active: false, stuck: false };
   try {
     state = await window.api.getKillSwitchState();
   } catch (e) {
     console.error('getKillSwitchState failed:', e);
     return;
   }
+
+  void refreshKillSwitchStatus(state);
+
+  const badge = optionalEl('killSwitchBadge');
+  if (!badge) return;
 
   const t = translations[getLang()];
   killSwitchArmed = state.active;

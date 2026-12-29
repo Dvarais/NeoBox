@@ -42,16 +42,8 @@ export function FetchSubscriptionWithInfo(arg1) {
   return window['go']['service']['AppService']['FetchSubscriptionWithInfo'](arg1);
 }
 
-export function FlushDNS() {
-  return window['go']['service']['AppService']['FlushDNS']();
-}
-
 export function GenerateQRCodePNG(arg1) {
   return window['go']['service']['AppService']['GenerateQRCodePNG'](arg1);
-}
-
-export function GetAppCodename() {
-  return window['go']['service']['AppService']['GetAppCodename']();
 }
 
 export function GetAppVersion() {
@@ -90,36 +82,12 @@ export function GetSubscriptions() {
   return window['go']['service']['AppService']['GetSubscriptions']();
 }
 
-export function GetVPNState() {
-  return window['go']['service']['AppService']['GetVPNState']();
-}
-
 export function ImportClipboard(arg1) {
   return window['go']['service']['AppService']['ImportClipboard'](arg1);
 }
 
 export function ImportSettings() {
   return window['go']['service']['AppService']['ImportSettings']();
-}
-
-export function InitTray(arg1, arg2) {
-  return window['go']['service']['AppService']['InitTray'](arg1, arg2);
-}
-
-export function IsQuitting() {
-  return window['go']['service']['AppService']['IsQuitting']();
-}
-
-export function IsVPNConnected() {
-  return window['go']['service']['AppService']['IsVPNConnected']();
-}
-
-export function MeasureActiveConnectionSpeed(arg1, arg2, arg3) {
-  return window['go']['service']['AppService']['MeasureActiveConnectionSpeed'](arg1, arg2, arg3);
-}
-
-export function MutexHandle() {
-  return window['go']['service']['AppService']['MutexHandle']();
 }
 
 export function NotifyWindowHidden() {
@@ -138,20 +106,8 @@ export function PingServer(arg1) {
   return window['go']['service']['AppService']['PingServer'](arg1);
 }
 
-export function Quit() {
-  return window['go']['service']['AppService']['Quit']();
-}
-
 export function RebuildTrayProfiles() {
   return window['go']['service']['AppService']['RebuildTrayProfiles']();
-}
-
-export function RebuildTrayServers() {
-  return window['go']['service']['AppService']['RebuildTrayServers']();
-}
-
-export function RebuildTrayToggles() {
-  return window['go']['service']['AppService']['RebuildTrayToggles']();
 }
 
 export function RequestAdmin() {
@@ -186,52 +142,16 @@ export function SaveSubscriptions(arg1) {
   return window['go']['service']['AppService']['SaveSubscriptions'](arg1);
 }
 
-export function SelectAndConnectServer(arg1) {
-  return window['go']['service']['AppService']['SelectAndConnectServer'](arg1);
-}
-
 export function SessionTraffic() {
   return window['go']['service']['AppService']['SessionTraffic']();
-}
-
-export function SetContext(arg1) {
-  return window['go']['service']['AppService']['SetContext'](arg1);
 }
 
 export function SetGlobalHotkeys(arg1, arg2, arg3) {
   return window['go']['service']['AppService']['SetGlobalHotkeys'](arg1, arg2, arg3);
 }
 
-export function SetMutexHandle(arg1) {
-  return window['go']['service']['AppService']['SetMutexHandle'](arg1);
-}
-
-export function SetQuitting(arg1) {
-  return window['go']['service']['AppService']['SetQuitting'](arg1);
-}
-
-export function SetSystemProxy(arg1) {
-  return window['go']['service']['AppService']['SetSystemProxy'](arg1);
-}
-
-export function SetWindowVisible(arg1) {
-  return window['go']['service']['AppService']['SetWindowVisible'](arg1);
-}
-
-export function StartAutoUpdateScheduler() {
-  return window['go']['service']['AppService']['StartAutoUpdateScheduler']();
-}
-
 export function StartXray(arg1, arg2, arg3) {
   return window['go']['service']['AppService']['StartXray'](arg1, arg2, arg3);
-}
-
-export function StopAutoUpdateScheduler() {
-  return window['go']['service']['AppService']['StopAutoUpdateScheduler']();
-}
-
-export function StopGlobalHotkeys() {
-  return window['go']['service']['AppService']['StopGlobalHotkeys']();
 }
 
 export function StopXray() {

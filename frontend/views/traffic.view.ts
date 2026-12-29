@@ -6,14 +6,14 @@ import type { Translations } from '../modules/translations';
  */
 export function formatSpeedParts(bytesPerSec: number): { value: string; unit: string } {
   const units = ['B/s', 'KB/s', 'MB/s', 'GB/s', 'TB/s'];
-  if (!bytesPerSec || bytesPerSec <= 0) return { value: '0', unit: units[0] };
+  if (!bytesPerSec || bytesPerSec <= 0) return { value: '0', unit: 'B/s' };
 
   const k = 1024;
   const i = Math.min(Math.floor(Math.log(bytesPerSec) / Math.log(k)), units.length - 1);
   const scaled = bytesPerSec / Math.pow(k, i);
   return {
     value: scaled >= 100 ? String(Math.round(scaled)) : scaled.toFixed(1),
-    unit: units[i],
+    unit: units[i] ?? 'B/s',
   };
 }
 
@@ -22,14 +22,14 @@ export function formatSpeedParts(bytesPerSec: number): { value: string; unit: st
  */
 export function formatBytesParts(bytes: number): { value: string; unit: string } {
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-  if (!bytes || bytes <= 0) return { value: '0', unit: units[0] };
+  if (!bytes || bytes <= 0) return { value: '0', unit: 'B' };
 
   const k = 1024;
   const i = Math.min(Math.floor(Math.log(bytes) / Math.log(k)), units.length - 1);
   const scaled = bytes / Math.pow(k, i);
   return {
     value: scaled >= 100 || i === 0 ? String(Math.round(scaled)) : scaled.toFixed(1),
-    unit: units[i],
+    unit: units[i] ?? 'B',
   };
 }
 

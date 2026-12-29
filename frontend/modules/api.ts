@@ -318,6 +318,7 @@ export interface ConnectionsSnapshot {
   connections: ConnectionRow[];
   /** Сколько соединений у ядра всего — строк приходит не больше 200. */
   total: number;
+  error?: string;
 }
 
 /**
@@ -429,6 +430,7 @@ export interface NeoBoxApi {
    * включая неудачу. По завершении бэкенд шлёт 'subscriptions-updated'.
    */
   updateSubscriptionNow(id: string): Promise<void>;
+  importClipboard(text: string): Promise<string[]>;
   importFromClipboard(): Promise<void>;
   decodeBase64(str: string): string;
 
@@ -453,8 +455,8 @@ export interface NeoBoxApi {
   bringToFront(): Promise<void>;
   minimize(): void;
   close(): void;
-  onWindowHidden(cb: () => void): void;
-  onWindowRestored(cb: () => void): void;
+  onWindowHidden(cb: () => void): Unsubscribe;
+  onWindowRestored(cb: () => void): Unsubscribe;
   /** Сообщает бэкенду, что окно снова на экране (разворот мимо трея). */
   notifyWindowShown(): Promise<void>;
 
@@ -462,8 +464,8 @@ export interface NeoBoxApi {
   onLog(cb: (lines: string[]) => void): Unsubscribe;
   onStarted(cb: () => void): Unsubscribe;
   onStopped(cb: () => void): Unsubscribe;
-  onPingResult(cb: (result: PingResult) => void): void;
-  onSubscriptionResult(cb: (links: string[]) => void): void;
+  onPingResult(cb: (result: PingResult) => void): Unsubscribe;
+  onSubscriptionResult(cb: (links: string[]) => void): Unsubscribe;
   onSubscriptionsUpdated(cb: () => void): Unsubscribe;
   onServerSwitched(cb: (data: { link: string; name: string }) => void): Unsubscribe;
 

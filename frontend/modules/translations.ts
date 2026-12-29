@@ -419,6 +419,10 @@ const RU = {
   hotkeyHint: 'Нажмите поле и введите сочетание. Нужен хотя бы один модификатор — Ctrl, Shift, Alt или Win.',
   watchdogServerDead: 'Сервер не пропускает трафик',
   watchdogServerDeadAlert: 'Сервер отвечает, но трафик через него не идёт, а запасных в подписках не нашлось. Обычно это значит, что узел заблокирован или подписка истекла — выберите другой сервер вручную.',
+  watchdogReconnectFailed: 'Не удалось переподключиться',
+  hintConnected: 'Защищённый туннель активен',
+  hintConnecting: 'Установка соединения...',
+  hintDisconnected: 'Нажмите для подключения',
 
   // Значки типа правила в таблице «Маршрутов». Английские в обеих таблицах —
   // это короткие технические ярлыки, и такими они были до переноса. Здесь они
@@ -428,7 +432,26 @@ const RU = {
   ruleBadgeSuffix: 'Suffix',
   ruleBadgeKeyword: 'Keyword',
   ruleBadgeIp: 'IP/CIDR',
-  ruleBadgeProcess: 'Process'
+  ruleBadgeProcess: 'Process',
+  subTabsLabel: 'Вкладки подписок',
+  routesRegionalTitle: 'Региональные правила',
+  routesRegionalDesc: 'Автоматическая маршрутизация трафика для сохранения доступа к локальным ресурсам.',
+  routesBypassRuHint: 'Трафик к российским сайтам, банкам и сервисам направляется напрямую вне VPN без потери скорости.',
+  logsEmptyText: 'Ничего не найдено',
+  lanProtocolSocks5: 'SOCKS5 (рекомендуется)',
+  lanProtocolHttp: 'HTTP',
+  lanQrAlt: 'QR-код LAN прокси',
+  defaultModalTitle: 'Введите значение',
+  tunOnlyBadge: 'Только TUN',
+  serversCountShort: '{n} серв.',
+  subsCountShort: '{n} подп.',
+  lanQrAltWithUri: 'QR-код: {uri}',
+  dnsValidationError: 'Ошибка проверки DNS',
+  autoViaNode: 'Авто • через {node}',
+  autoUrlTestLabel: '⚡ URLTest',
+  autoSelectionLabel: 'Автовыбор',
+  autoSpeedLabel: 'Авто',
+  clipboardReadError: 'Не удалось прочитать буфер обмена',
 };
 
 /** Полный набор подписей интерфейса, как его задаёт русская таблица. */
@@ -822,12 +845,35 @@ const EN: Translations = {
   hotkeyHint: 'Click a field and press the combination. At least one modifier is required — Ctrl, Shift, Alt or Win.',
   watchdogServerDead: 'Server is not passing traffic',
   watchdogServerDeadAlert: 'The server answers but no traffic passes through it, and no working alternative was found in your subscriptions. That usually means the node is blocked or the subscription has expired — pick another server by hand.',
+  watchdogReconnectFailed: 'Watchdog reconnect failed',
+  hintConnected: 'Secured tunnel active',
+  hintConnecting: 'Connecting...',
+  hintDisconnected: 'Press to connect',
 
   ruleBadgeDomain: 'Domain',
   ruleBadgeSuffix: 'Suffix',
   ruleBadgeKeyword: 'Keyword',
   ruleBadgeIp: 'IP/CIDR',
-  ruleBadgeProcess: 'Process'
+  ruleBadgeProcess: 'Process',
+  subTabsLabel: 'Subscription tabs',
+  routesRegionalTitle: 'Regional Rules',
+  routesRegionalDesc: 'Automatic traffic routing to keep access to local services.',
+  routesBypassRuHint: 'Traffic to domestic websites, banks, and services routes directly outside the VPN at full speed.',
+  logsEmptyText: 'Nothing found',
+  lanProtocolSocks5: 'SOCKS5 (recommended)',
+  lanProtocolHttp: 'HTTP',
+  lanQrAlt: 'LAN Proxy QR Code',
+  defaultModalTitle: 'Enter value',
+  tunOnlyBadge: 'TUN Only',
+  serversCountShort: '{n} servers',
+  subsCountShort: '{n} subs',
+  lanQrAltWithUri: 'QR Code: {uri}',
+  dnsValidationError: 'DNS validation error',
+  autoViaNode: 'Auto • via {node}',
+  autoUrlTestLabel: '⚡ URLTest',
+  autoSelectionLabel: 'Automatic Selection',
+  autoSpeedLabel: 'Auto',
+  clipboardReadError: 'Could not read clipboard',
 };
 
 export const translations: Record<Language, Translations> = { RU, EN };

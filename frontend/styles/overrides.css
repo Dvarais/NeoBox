@@ -1,0 +1,90 @@
+@media (forced-colors: active) {
+  :focus-visible,
+  input[type="text"]:focus-visible,
+  input[type="search"]:focus-visible,
+  input[type="password"]:focus-visible,
+  input[type="url"]:focus-visible,
+  input[type="number"]:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible {
+    outline-color: Highlight;
+  }
+
+  .nav-item.active,
+  .log-tab.active,
+  .process-tab.active,
+  .sort-item.active,
+  .server-card.selected,
+  .theme-mode[aria-checked="true"],
+  .theme-swatch[aria-checked="true"],
+  .conn-view-btn.active {
+    border: 2px solid Highlight;
+  }
+
+  .status-dot,
+  .theme-swatch,
+  .theme-swatch-accent,
+  .color-well {
+    forced-color-adjust: none;
+  }
+}
+
+@media (min-width: 900px) {
+  main {
+    padding-left: 30px;
+    padding-right: 30px;
+  }
+}
+
+@media (pointer: coarse) {
+  .control-btn { width: 40px; height: 40px; }
+  .scroll-arrow { width: 36px; height: 36px; }
+  .sort-item { padding: 12px; }
+  .log-tab { padding: 12px 0; }
+  .server-star { padding: 10px; }
+}
+
+@media (hover: none) {
+  .conn-group-actions--compact { opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  @keyframes fadeIn {
+    from { opacity: 0; }
+    to   { opacity: 1; }
+  }
+  @keyframes modalScaleUp {
+    from { opacity: 0; }
+    to   { opacity: 1; }
+  }
+  @keyframes modalScaleIn {
+    from { opacity: 0; }
+    to   { opacity: 1; }
+  }
+  .power-btn.connecting::after {
+    animation: none;
+    opacity: 0.65;
+  }
+  .power-btn.arrived::after {
+    animation: none;
+  }
+  .status-dot.connecting {
+    animation: none;
+  }
+  .server-card:hover,
+  .custom-scroll-widget .scroll-arrow:hover {
+    transform: none;
+  }
+  body.window-hidden {
+    transform: none;
+  }
+  .dns-leak-spinner {
+    animation-duration: 1.4s;
+  }
+  .update-modal-content.downloading .update-icon-wrapper {
+    animation-duration: 6s;
+  }
+  .conn-group-actions--compact {
+    transition: none;
+  }
+}
