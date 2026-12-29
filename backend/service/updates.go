@@ -45,42 +45,52 @@ func (s *AppService) GetAppVersion() string {
 	return currentVersion
 }
 
-// GetAppCodename exposes the release codename in Go backend services and metadata.
-func (s *AppService) GetAppCodename() string {
+func (s *AppService) getAppCodename() string {
 	return currentCodename
+}
+
+var updateCheckURL = "https://api.github.com/repos/Dvarais/NeoBox/releases/latest"
+var updateHTTPClient = func(timeout time.Duration, checkRedirect func(*http.Request, []*http.Request) error) *http.Client {
+	return &http.Client{
+		Timeout:       timeout,
+		CheckRedirect: checkRedirect,
+		Transport:     core.DefaultTransport(),
+	}
 }
 
 // CheckUpdates queries GitHub API to check if a new version is available.
 func (s *AppService) CheckUpdates() map[string]interface{} {
 	response := map[string]interface{}{"available": false}
 
-	client := &http.Client{
-		Timeout:   5 * time.Second,
-		Transport: core.DefaultTransport(),
-	}
-	req, err := http.NewRequest("GET", "https://api.github.com/repos/Dvarais/NeoBox/releases/latest", nil)
+	client := updateHTTPClient(5*time.Second, nil)
+	req, err := http.NewRequest("GET", updateCheckURL, nil)
 	if err != nil {
+		response["error"] = fmt.Sprintf("failed to build update request: %v", err)
 		return response
 	}
 	req.Header.Set("User-Agent", "NeoBox-App")
 
 	resp, err := client.Do(req)
 	if err != nil {
+		response["error"] = fmt.Sprintf("update check failed: %v", err)
 		return response
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
+		response["error"] = fmt.Sprintf("update server returned HTTP %d", resp.StatusCode)
 		return response
 	}
 
 	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 1*1024*1024)) // 1 MB limit
 	if err != nil {
+		response["error"] = fmt.Sprintf("failed to read update response: %v", err)
 		return response
 	}
 
 	var releaseInfo map[string]interface{}
 	if err := json.Unmarshal(bodyBytes, &releaseInfo); err != nil {
+		response["error"] = fmt.Sprintf("invalid update response JSON: %v", err)
 		return response
 	}
 
@@ -142,7 +152,7 @@ func (s *AppService) CheckUpdates() map[string]interface{} {
 				// response only had to omit the .sig asset to disable it entirely.
 				sigHex, sigErr := s.fetchAssetSignature(assets, exeName)
 				if sigErr != nil {
-					fmt.Printf("[update] no in-app install for %s: %v\n", exeName, sigErr)
+					s.logWarn("update", "no in-app install for %s: %v", exeName, sigErr)
 					response["signatureMissing"] = true
 				} else {
 					response["downloadUrl"] = exeURL
@@ -265,39 +275,37 @@ func (s *AppService) DownloadAndInstallUpdate(downloadURL string, signatureHex s
 		return fmt.Errorf("wails context is not initialized")
 	}
 
-	// Security: only allow downloads from GitHub over HTTPS. This prevents an
-	// attacker who can tamper with the GitHub API response from redirecting the
-	// download to a malicious binary.
 	if err := validateUpdateURL(downloadURL); err != nil {
 		return fmt.Errorf("invalid download URL: %w", err)
 	}
 
-	// SECURITY: signature verification is mandatory and is checked BEFORE the
-	// download starts. This binding is reachable from the frontend, so refusing
-	// an empty signature here — not only when publishing downloadUrl — is what
-	// makes an unsigned installer unrunnable through any path.
 	if err := security.ValidateSignatureHex(signatureHex); err != nil {
 		return fmt.Errorf("refusing to install unsigned update: %w", err)
 	}
 
-	// A fresh randomly-named directory rather than a fixed %TEMP%\neobox_update.exe:
-	// a predictable path lets anything else running as this user pre-plant or swap
-	// the file between verification and launch.
+	if !s.updates.updating.CompareAndSwap(false, true) {
+		return fmt.Errorf("update download already in progress")
+	}
+
 	tempDir, err := os.MkdirTemp("", "neobox-update-")
 	if err != nil {
+		s.updates.updating.Store(false)
 		return fmt.Errorf("failed to create update directory: %w", err)
 	}
-	// Restrict the directory to the current user as defence in depth.
 	if err := security.ProtectFile(tempDir); err != nil {
-		fmt.Printf("[update] warning: failed to restrict ACL on update directory: %v\n", err)
+		s.logWarn("update", "failed to restrict ACL on update directory: %v", err)
 	}
 	installerPath := filepath.Join(tempDir, "NeoBox_Setup.exe")
 
-	// Start downloading in a background goroutine so we return immediately to the frontend,
-	// allowing it to show the progress bar.
 	go func() {
+		releaseLock := true
+		defer func() {
+			if releaseLock {
+				s.updates.updating.Store(false)
+			}
+		}()
+
 		fail := func(message string) {
-			// The installer is untrusted or unusable — leave nothing executable behind.
 			_ = os.RemoveAll(tempDir)
 			wailsruntime.EventsEmit(wCtx, "update-error", message)
 		}
@@ -307,29 +315,26 @@ func (s *AppService) DownloadAndInstallUpdate(downloadURL string, signatureHex s
 			return
 		}
 
-		// Verify the installer's Ed25519 signature before execution. This ensures
-		// the binary was signed by the legitimate NeoBox release key, so a tampered
-		// installer cannot run even if the release or the API response is forged.
 		if verifyErr := security.VerifyFileSignature(installerPath, signatureHex); verifyErr != nil {
 			fail(i18n.T(i18n.ErrSignatureRejected, verifyErr))
 			return
 		}
 
-		// Download and verification complete!
 		wailsruntime.EventsEmit(wCtx, "update-complete", nil)
 
-		// Wait a split second for frontend to process before starting installer
-		time.Sleep(1 * time.Second)
+		if wCtx.Err() != nil || s.isQuitting() {
+			_ = os.RemoveAll(tempDir)
+			return
+		}
 
-		// Start installer asynchronously
 		if err := runInstallerElevated(installerPath); err != nil {
 			fail("Failed to start installer: " + err.Error())
 			return
 		}
 
-		// The installer now owns tempDir — it must NOT be removed from here.
-		// Quit our application immediately so the installer can overwrite NeoBox.exe
-		s.Quit()
+		// Installer started successfully; keep updating=true as app exits.
+		releaseLock = false
+		s.quit()
 		wailsruntime.Quit(wCtx)
 	}()
 

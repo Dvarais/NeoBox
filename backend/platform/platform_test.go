@@ -12,7 +12,6 @@ func (m *mockDNSManager) FlushCache() error { return nil }
 
 type mockPlatform struct {
 	paths      platform.PathManager
-	security   platform.SecurityManager
 	firewall   platform.FirewallManager
 	proxy      platform.ProxyManager
 	privileges platform.PrivilegeManager
@@ -23,7 +22,6 @@ type mockPlatform struct {
 }
 
 func (m *mockPlatform) Paths() platform.PathManager           { return m.paths }
-func (m *mockPlatform) Security() platform.SecurityManager     { return m.security }
 func (m *mockPlatform) Firewall() platform.FirewallManager     { return m.firewall }
 func (m *mockPlatform) Proxy() platform.ProxyManager           { return m.proxy }
 func (m *mockPlatform) Privileges() platform.PrivilegeManager { return m.privileges }
@@ -33,6 +31,11 @@ func (m *mockPlatform) DNS() platform.DNSManager               { return m.dns }
 func (m *mockPlatform) Processes() platform.ProcessManager     { return m.processes }
 
 func TestPlatformRegistration(t *testing.T) {
+	orig := platform.Current()
+	t.Cleanup(func() {
+		platform.SetCurrent(orig)
+	})
+
 	mock := &mockPlatform{dns: &mockDNSManager{}}
 	platform.SetCurrent(mock)
 	if platform.Current() != mock {

@@ -46,14 +46,23 @@ func (c *collector) batchCount() int {
 // waitFor polls until cond holds or the deadline passes.
 func waitFor(t *testing.T, timeout time.Duration, cond func() bool) bool {
 	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if cond() {
-			return true
-		}
-		time.Sleep(5 * time.Millisecond)
+	if cond() {
+		return true
 	}
-	return cond()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-timer.C:
+			return cond()
+		case <-ticker.C:
+			if cond() {
+				return true
+			}
+		}
+	}
 }
 
 func TestLogStreamerBatchesManyLinesIntoFewEvents(t *testing.T) {
@@ -88,10 +97,16 @@ func TestLogStreamerHoldsLinesWhileWindowHidden(t *testing.T) {
 		sync.Mutex
 		v bool
 	}
+	polled := make(chan struct{}, 16)
 	ls := newLogStreamer(c.emit, func() bool {
 		visible.Lock()
-		defer visible.Unlock()
-		return visible.v
+		v := visible.v
+		visible.Unlock()
+		select {
+		case polled <- struct{}{}:
+		default:
+		}
+		return v
 	})
 	defer ls.stopStreaming()
 
@@ -99,7 +114,14 @@ func TestLogStreamerHoldsLinesWhileWindowHidden(t *testing.T) {
 		ls.WriteMessage(0, fmt.Sprintf("hidden %d", i))
 	}
 
-	time.Sleep(4 * logFlushInterval)
+	// Wait deterministically for at least two periodic flush ticks while hidden.
+	for i := 0; i < 2; i++ {
+		select {
+		case <-polled:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for logStreamer periodic visibility check")
+		}
+	}
 	if n := len(c.entries()); n != 0 {
 		t.Fatalf("emitted %d entries while window hidden, want 0", n)
 	}

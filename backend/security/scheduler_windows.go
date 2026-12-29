@@ -4,6 +4,7 @@ package security
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -76,10 +77,15 @@ func RemoveAutostart(taskName string) error {
 
 	k, err := registry.OpenKey(registry.CURRENT_USER, autostartRunKey, registry.SET_VALUE)
 	if err != nil {
-		return nil
+		if errors.Is(err, registry.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("failed to open Run registry key: %w", err)
 	}
 	defer k.Close()
-	_ = k.DeleteValue(safeName)
+	if err := k.DeleteValue(safeName); err != nil && !errors.Is(err, registry.ErrNotExist) {
+		return fmt.Errorf("failed to delete autostart value: %w", err)
+	}
 	return nil
 }
 
@@ -135,21 +141,42 @@ var (
 var defaultProfiles = []string{"domainprofile", "privateprofile", "publicprofile"}
 var policyRegex = regexp.MustCompile(`(?i)(block|allow)inbound\s*,\s*(block|allow)outbound`)
 
+func showProfilePolicy(profile string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "netsh", "advfirewall", "show", profile, "firewallpolicy")
+	hideWindow(cmd)
+	out, err := cmd.Output()
+	if err != nil {
+		return "", err
+	}
+	match := policyRegex.FindString(string(out))
+	if match == "" {
+		return "", nil
+	}
+	return strings.ToLower(strings.ReplaceAll(match, " ", "")), nil
+}
+
 func saveCurrentFirewallPolicies() {
+	saveCurrentFirewallPoliciesWith(KillSwitchRulesPresent, showProfilePolicy)
+}
+
+func saveCurrentFirewallPoliciesWith(rulesPresent func() bool, readPolicy func(profile string) (string, error)) {
+	if rulesPresent != nil && rulesPresent() {
+		return
+	}
+
 	savedPoliciesMu.Lock()
 	defer savedPoliciesMu.Unlock()
 
+	if len(savedPolicies) > 0 {
+		return
+	}
+
 	for _, profile := range defaultProfiles {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		cmd := exec.CommandContext(ctx, "netsh", "advfirewall", "show", profile, "firewallpolicy")
-		hideWindow(cmd)
-		out, err := cmd.Output()
-		cancel()
-		if err == nil {
-			match := policyRegex.FindString(string(out))
-			if match != "" {
-				savedPolicies[profile] = strings.ToLower(strings.ReplaceAll(match, " ", ""))
-			}
+		policy, err := readPolicy(profile)
+		if err == nil && policy != "" {
+			savedPolicies[profile] = policy
 		}
 	}
 }
@@ -159,6 +186,17 @@ func restoreFirewallPolicies() error {
 	defer savedPoliciesMu.Unlock()
 
 	if len(savedPolicies) == 0 {
+		anyBlockedOrUnknown := false
+		for _, profile := range defaultProfiles {
+			policy, err := showProfilePolicy(profile)
+			if err != nil || strings.HasSuffix(policy, ",blockoutbound") {
+				anyBlockedOrUnknown = true
+				break
+			}
+		}
+		if !anyBlockedOrUnknown {
+			return nil
+		}
 		return runNetsh("advfirewall", "set", "allprofiles", "firewallpolicy", "blockinbound,allowoutbound")
 	}
 
@@ -220,6 +258,8 @@ func EnableKillSwitch(serverHost string) error {
 	// Tier 1: Try Native Kernel WFP with Dynamic Session (0 ms teardown on crash)
 	if err := EnableWFPKillSwitch(ips, tunName); err == nil {
 		return nil
+	} else {
+		fmt.Printf("[killswitch] WFP unavailable (%v), falling back to netsh\n", err)
 	}
 
 	// Tier 2: Fallback to netsh if BFE service is unavailable
@@ -262,23 +302,32 @@ func enableNetshKillSwitch(ips []net.IP, tunName string) error {
 	}
 
 	// 5. Allow current NeoBox executable (which embeds sing-box core and its encrypted tunnel transport)
-	if exe, err := os.Executable(); err == nil && exe != "" {
-		_ = runNetsh("advfirewall", "firewall", "add", "rule",
-			"name=NeoBox-KillSwitch-App",
-			"dir=out",
-			"action=allow",
-			"program="+exe,
-			"profile=any",
-			"description="+killSwitchDesc,
-		)
+	exe, err := os.Executable()
+	if err != nil {
+		_ = DisableKillSwitch()
+		return fmt.Errorf("failed to resolve executable path for Kill Switch: %w", err)
+	}
+	if exe == "" {
+		_ = DisableKillSwitch()
+		return fmt.Errorf("failed to resolve executable path for Kill Switch: empty path")
+	}
+	if err := runNetsh("advfirewall", "firewall", "add", "rule",
+		"name=NeoBox-KillSwitch-App",
+		"dir=out",
+		"action=allow",
+		"program="+exe,
+		"profile=any",
+		"description="+killSwitchDesc,
+	); err != nil {
+		_ = DisableKillSwitch()
+		return fmt.Errorf("failed to allow NeoBox application: %w", err)
 	}
 
 	// 6. Allow traffic routed through the virtual TUN adapter ("tun-neobox") via PowerShell InterfaceAlias
 	if tunName != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		defer cancel()
-		psCmd := fmt.Sprintf(`New-NetFirewallRule -Name 'NeoBox-KillSwitch-TUN' -DisplayName 'NeoBox-KillSwitch-TUN' -Direction Outbound -InterfaceAlias '%s' -Action Allow -Description '%s'`, tunName, killSwitchDesc)
-		cmd := exec.CommandContext(ctx, "powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", psCmd)
+		cmd := buildTunFirewallRuleCmd(ctx, tunName)
 		hideWindow(cmd)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			_ = DisableKillSwitch()
@@ -308,30 +357,52 @@ var killSwitchRuleNames = []string{
 
 // DisableKillSwitch removes the NeoBox firewall rules and restores default policy.
 func DisableKillSwitch() error {
-	_ = DisableWFPKillSwitch()
-
-	// 1. Revert default outbound policy back to saved state (or standard allow)
-	_ = restoreFirewallPolicies()
-
-	// 2. Remove all created firewall rules
-	removeKillSwitchRules()
-
-	if remaining := KillSwitchRulesPresent(); remaining {
-		return fmt.Errorf("NeoBox firewall rules are still present after removal — administrator rights are required to delete them")
-	}
-	return nil
+	return disableKillSwitchWith(DisableWFPKillSwitch, restoreFirewallPolicies, removeKillSwitchRules, KillSwitchRulesPresent)
 }
 
-// KillSwitchRulesPresent reports whether any NeoBox firewall rule currently exists.
+func disableKillSwitchWith(
+	disableWFP func() error,
+	restorePolicies func() error,
+	removeRules func(),
+	rulesPresent func() bool,
+) error {
+	wfpErr := disableWFP()
+
+	// 1. Revert default outbound policy back to saved state (or standard allow)
+	restoreErr := restorePolicies()
+
+	// 2. Remove all created firewall rules
+	removeRules()
+
+	if rulesPresent() {
+		return fmt.Errorf("NeoBox firewall rules are still present after removal — administrator rights are required to delete them")
+	}
+	if wfpErr != nil {
+		return wfpErr
+	}
+	return restoreErr
+}
+
+// KillSwitchRulesPresent reports whether any NeoBox firewall rule or stuck blockoutbound policy exists.
 func KillSwitchRulesPresent() bool {
-	if IsWFPActive() {
+	return killSwitchRulesPresentWith(IsWFPActive, func(name string) bool {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "netsh", "advfirewall", "firewall", "show", "rule", "name="+name)
+		hideWindow(cmd)
+		return cmd.Run() == nil
+	}, showProfilePolicy)
+}
+
+func killSwitchRulesPresentWith(
+	wfpActive func() bool,
+	ruleExists func(name string) bool,
+	readPolicy func(profile string) (string, error),
+) bool {
+	if wfpActive != nil && wfpActive() {
 		return true
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-
-	// Check core NeoBox rules
 	checkRules := []string{
 		"NeoBox-KillSwitch-LAN",
 		"NeoBox-KillSwitch-Allow",
@@ -340,9 +411,13 @@ func KillSwitchRulesPresent() bool {
 	}
 
 	for _, name := range checkRules {
-		cmd := exec.CommandContext(ctx, "netsh", "advfirewall", "firewall", "show", "rule", "name="+name)
-		hideWindow(cmd)
-		if err := cmd.Run(); err == nil {
+		if ruleExists(name) {
+			return true
+		}
+	}
+
+	for _, profile := range defaultProfiles {
+		if policy, err := readPolicy(profile); err == nil && strings.HasSuffix(policy, ",blockoutbound") {
 			return true
 		}
 	}
@@ -361,4 +436,14 @@ func runNetsh(args ...string) error {
 			strings.Join(args, " "), err, strings.TrimSpace(string(out)))
 	}
 	return nil
+}
+
+func buildTunFirewallRuleCmd(ctx context.Context, tunName string) *exec.Cmd {
+	const psCmd = `New-NetFirewallRule -Name 'NeoBox-KillSwitch-TUN' -DisplayName 'NeoBox-KillSwitch-TUN' -Direction Outbound -InterfaceAlias $env:NEOBOX_TUN_ALIAS -Action Allow -Description $env:NEOBOX_KS_DESC`
+	cmd := exec.CommandContext(ctx, "powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", psCmd)
+	cmd.Env = append(os.Environ(),
+		"NEOBOX_TUN_ALIAS="+tunName,
+		"NEOBOX_KS_DESC="+killSwitchDesc,
+	)
+	return cmd
 }

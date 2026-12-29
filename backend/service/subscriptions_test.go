@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -166,6 +167,106 @@ func TestRefreshSkipsClipboardSubscriptions(t *testing.T) {
 	}
 	if got[0].LastError != "" {
 		t.Errorf("подписке из буфера приписали ошибку загрузки: %q", got[0].LastError)
+	}
+}
+
+func TestDueForUpdate_LocalAndNonRemoteURLs(t *testing.T) {
+	now := time.Now()
+	nonRemote := []string{
+		"",
+		"   ",
+		"clipboard",
+		"qrcode",
+		"ftp://example.com/sub",
+		"file:///etc/hosts",
+		"not-a-url",
+		"http://",
+		"https://:443/sub",
+	}
+	for _, rawURL := range nonRemote {
+		sub := Subscription{URL: rawURL, UpdatedAt: 0}
+		if sub.dueForUpdate(now) {
+			t.Errorf("dueForUpdate(%q) = true, want false", rawURL)
+		}
+	}
+
+	remote := []string{
+		"http://example.com/sub",
+		"https://example.com/sub",
+		"HTTPS://EXAMPLE.COM/sub",
+	}
+	for _, rawURL := range remote {
+		sub := Subscription{URL: rawURL, UpdatedAt: 0}
+		if !sub.dueForUpdate(now) {
+			t.Errorf("dueForUpdate(%q) = false, want true", rawURL)
+		}
+	}
+}
+
+func TestRefreshSubscriptions_SkipsLocalAndNonRemoteURLs(t *testing.T) {
+	s := newSubService(t)
+
+	subs := []Subscription{
+		{ID: "empty", Name: "Empty", URL: "", Links: []string{"vless://a@1.1.1.1:443#a"}},
+		{ID: "clip", Name: "Clipboard", URL: "clipboard", Links: []string{"vless://b@1.1.1.1:443#b"}},
+		{ID: "qr", Name: "QR", URL: "qrcode", Links: []string{"vless://c@1.1.1.1:443#c"}},
+		{ID: "ftp", Name: "FTP", URL: "ftp://example.com/sub", Links: []string{"vless://d@1.1.1.1:443#d"}},
+		{ID: "file", Name: "File", URL: "file:///etc/hosts", Links: []string{"vless://e@1.1.1.1:443#e"}},
+		{ID: "bad", Name: "Bad", URL: "not-a-url", Links: []string{"vless://f@1.1.1.1:443#f"}},
+		{ID: "http", Name: "HTTP", URL: "http://example.com/sub"},
+		{ID: "https", Name: "HTTPS", URL: "https://example.com/sub"},
+	}
+	raw, err := json.Marshal(subs)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if !s.SaveSubscriptions(string(raw)) {
+		t.Fatal("SaveSubscriptions failed")
+	}
+
+	origFetch := fetchSubscriptionPayload
+	t.Cleanup(func() { fetchSubscriptionPayload = origFetch })
+
+	var mu sync.Mutex
+	var fetched []string
+	fetchSubscriptionPayload = func(_ context.Context, subURL string) (*core.SubscriptionPayload, error) {
+		mu.Lock()
+		fetched = append(fetched, subURL)
+		mu.Unlock()
+		return &core.SubscriptionPayload{Links: []string{"vless://fresh@2.2.2.2:443#fresh"}}, nil
+	}
+
+	s.refreshSubscriptions(context.Background(), func(Subscription) bool { return true })
+
+	if len(fetched) != 2 {
+		t.Fatalf("fetched URLs = %v, want only http and https remote URLs", fetched)
+	}
+
+	var got []Subscription
+	if err := json.Unmarshal([]byte(s.GetSubscriptions()), &got); err != nil {
+		t.Fatalf("GetSubscriptions: %v", err)
+	}
+	byID := make(map[string]Subscription, len(got))
+	for _, sub := range got {
+		byID[sub.ID] = sub
+	}
+	for _, id := range []string{"empty", "clip", "qr", "ftp", "file", "bad"} {
+		sub := byID[id]
+		if sub.LastError != "" {
+			t.Errorf("local/invalid sub %q got LastError=%q, want empty", id, sub.LastError)
+		}
+		if sub.IsCached {
+			t.Errorf("local/invalid sub %q got IsCached=true, want false", id)
+		}
+		if sub.UpdatedAt != 0 {
+			t.Errorf("local/invalid sub %q got UpdatedAt=%d, want 0", id, sub.UpdatedAt)
+		}
+	}
+	for _, id := range []string{"http", "https"} {
+		sub := byID[id]
+		if sub.UpdatedAt == 0 || len(sub.Links) != 1 || sub.LastError != "" {
+			t.Errorf("remote sub %q was not updated properly: %+v", id, sub)
+		}
 	}
 }
 
@@ -420,5 +521,101 @@ func TestMergeFetchedSubscriptionsMarksCachedWhenFailed(t *testing.T) {
 	}
 	if got[0].LastError != "502 Bad Gateway" {
 		t.Errorf("expected LastError to be recorded: %q", got[0].LastError)
+	}
+}
+
+func TestRefreshSubscriptionsCancelNoDeadlock(t *testing.T) {
+	s := newSubService(t)
+
+	// > maxConcurrent (3) targets so the fourth blocks on sem while ctx is cancelled.
+	subs := make([]Subscription, 6)
+	for i := range subs {
+		subs[i] = Subscription{
+			ID:  string(rune('a' + i)),
+			URL: "https://example.com/sub",
+		}
+	}
+	raw, err := json.Marshal(subs)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if !s.SaveSubscriptions(string(raw)) {
+		t.Fatal("SaveSubscriptions failed")
+	}
+
+	origFetch := fetchSubscriptionPayload
+	t.Cleanup(func() { fetchSubscriptionPayload = origFetch })
+
+	started := make(chan struct{}, 6)
+	release := make(chan struct{})
+	fetchSubscriptionPayload = func(ctx context.Context, _ string) (*core.SubscriptionPayload, error) {
+		started <- struct{}{}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-release:
+			return &core.SubscriptionPayload{Links: []string{"vless://a@1.1.1.1:443#a"}}, nil
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.refreshSubscriptions(ctx, func(Subscription) bool { return true })
+	}()
+
+	// Wait until all 3 concurrent workers have acquired sem and are inside fetch.
+	for i := 0; i < 3; i++ {
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			cancel()
+			close(release)
+			t.Fatal("timed out waiting for concurrent workers to start")
+		}
+	}
+
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("refreshSubscriptions deadlocked on context cancellation")
+	}
+}
+
+func TestRefreshSubscriptionsPanicRecovery(t *testing.T) {
+	s := newSubService(t)
+	subs := []Subscription{
+		{ID: "panic-sub", Name: "Panic", URL: "https://example.com/1"},
+		{ID: "ok-sub", Name: "OK", URL: "https://example.com/2"},
+	}
+	raw, err := json.Marshal(subs)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if !s.SaveSubscriptions(string(raw)) {
+		t.Fatal("SaveSubscriptions failed")
+	}
+
+	origFetch := fetchSubscriptionPayload
+	t.Cleanup(func() { fetchSubscriptionPayload = origFetch })
+	fetchSubscriptionPayload = func(_ context.Context, subURL string) (*core.SubscriptionPayload, error) {
+		if strings.HasSuffix(subURL, "/1") {
+			panic("boom inside fetch")
+		}
+		return &core.SubscriptionPayload{Links: []string{"vless://a@1.1.1.1:443#ok"}}, nil
+	}
+
+	s.refreshSubscriptions(context.Background(), func(Subscription) bool { return true })
+
+	var got []Subscription
+	if err := json.Unmarshal([]byte(s.GetSubscriptions()), &got); err != nil {
+		t.Fatalf("GetSubscriptions: %v", err)
+	}
+	if len(got) != 2 || len(got[1].Links) != 1 {
+		t.Fatalf("expected second subscription to complete after worker panic recovery, got %+v", got)
 	}
 }

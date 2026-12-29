@@ -3,13 +3,20 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"NeoBox/backend/core"
+	"NeoBox/backend/platform"
 	"NeoBox/backend/storage"
+	sclog "github.com/sagernet/sing-box/log"
 )
 
 // Переключение сервера при живой сети и мёртвом узле.
@@ -126,7 +133,7 @@ func TestSwitchToLiveServerExcludesCurrent(t *testing.T) {
 
 	current := deadLink
 	s := serviceWithSubs(t, current, live)
-	s.watchdogLink = current
+	s.vpn.watchdogLink = current
 
 	tried := map[string]bool{}
 	got := s.switchToLiveServer(context.Background(), tried)
@@ -136,22 +143,22 @@ func TestSwitchToLiveServerExcludesCurrent(t *testing.T) {
 	if !tried[current] {
 		t.Error("текущий сервер не помечен как испробованный")
 	}
-	if s.watchdogLink != live {
-		t.Errorf("watchdogLink остался %q", s.watchdogLink)
+	if s.vpn.watchdogLink != live {
+		t.Errorf("watchdogLink остался %q", s.vpn.watchdogLink)
 	}
 }
 
 // Менять не на что — метод обязан сказать об этом, а не подсунуть тот же узел.
 func TestSwitchToLiveServerWithoutAlternatives(t *testing.T) {
 	s := serviceWithSubs(t, deadLink)
-	s.watchdogLink = deadLink
+	s.vpn.watchdogLink = deadLink
 
 	tried := map[string]bool{}
 	if got := s.switchToLiveServer(context.Background(), tried); got != "" {
 		t.Fatalf("при мёртвых кандидатах выбрано %q", got)
 	}
-	if s.watchdogLink != deadLink {
-		t.Errorf("ссылка подменена, хотя выбирать было не из чего: %q", s.watchdogLink)
+	if s.vpn.watchdogLink != deadLink {
+		t.Errorf("ссылка подменена, хотя выбирать было не из чего: %q", s.vpn.watchdogLink)
 	}
 }
 
@@ -161,11 +168,11 @@ func TestSwitchToLiveServerAccumulatesTried(t *testing.T) {
 	first := "vless://a@127.0.0.1:1?type=tcp#first"
 	second := "vless://b@127.0.0.1:2?type=tcp#second"
 	s := serviceWithSubs(t, first, second)
-	s.watchdogLink = first
+	s.vpn.watchdogLink = first
 
 	tried := map[string]bool{}
 	s.switchToLiveServer(context.Background(), tried)
-	s.watchdogLink = second
+	s.vpn.watchdogLink = second
 	s.switchToLiveServer(context.Background(), tried)
 
 	if !tried[first] || !tried[second] {
@@ -190,52 +197,55 @@ func TestWatchdogCandidatesNoSubscriptions(t *testing.T) {
 
 func TestWatchdogEarlyCancelExitsPromptly(t *testing.T) {
 	s := &AppService{coreManager: core.NewCoreManager()}
-	done := make(chan struct{})
-	go func() {
-		s.startWatchdog(deadLink, false)
-		close(done)
-	}()
+	s.startWatchdog(deadLink, false)
 
-	time.Sleep(50 * time.Millisecond)
+	s.vpn.watchdogMu.Lock()
+	done := s.vpn.watchdogDone
+	s.vpn.watchdogMu.Unlock()
+	if done == nil {
+		t.Fatal("expected watchdogDone channel to be set synchronously by startWatchdog")
+	}
+
 	s.stopWatchdog()
 
 	select {
 	case <-done:
 		// Exited promptly without leaking or blocking on 20s init timer
 	case <-time.After(2 * time.Second):
-		t.Fatal("startWatchdog did not exit promptly upon cancellation")
+		t.Fatal("runWatchdog did not exit promptly upon stopWatchdog")
 	}
 }
 
 func TestWatchdogRestartCancelsPrevious(t *testing.T) {
 	s := &AppService{coreManager: core.NewCoreManager()}
-	done1 := make(chan struct{})
-	go func() {
-		s.startWatchdog(deadLink, false)
-		close(done1)
-	}()
+	s.startWatchdog(deadLink, false)
 
-	time.Sleep(50 * time.Millisecond)
+	s.vpn.watchdogMu.Lock()
+	done1 := s.vpn.watchdogDone
+	s.vpn.watchdogMu.Unlock()
+	if done1 == nil {
+		t.Fatal("expected first watchdogDone channel to be set synchronously")
+	}
 
-	done2 := make(chan struct{})
-	go func() {
-		s.startWatchdog(deadLink, false)
-		close(done2)
-	}()
+	s.startWatchdog(deadLink, false)
 
 	select {
 	case <-done1:
-		// First watchdog was cancelled promptly by starting the second watchdog
+		// First watchdog was cancelled and awaited by starting the second watchdog
 	case <-time.After(2 * time.Second):
-		t.Fatal("first startWatchdog was not cancelled when second watchdog started")
+		t.Fatal("first runWatchdog was not cancelled when second watchdog started")
 	}
+
+	s.vpn.watchdogMu.Lock()
+	done2 := s.vpn.watchdogDone
+	s.vpn.watchdogMu.Unlock()
 
 	s.stopWatchdog()
 	select {
 	case <-done2:
 		// Second watchdog stopped promptly
 	case <-time.After(2 * time.Second):
-		t.Fatal("second startWatchdog did not exit on stopWatchdog")
+		t.Fatal("second runWatchdog did not exit on stopWatchdog")
 	}
 }
 
@@ -257,5 +267,308 @@ func TestWatchdogDialerContextCancellation(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
 		t.Fatalf("dialing took %v with cancelled context, expected immediate abort", elapsed)
+	}
+}
+
+func TestWatchdogZeroDelayStartStopNoLeak(t *testing.T) {
+	s := &AppService{coreManager: core.NewCoreManager()}
+	for i := 0; i < 50; i++ {
+		s.startWatchdog(deadLink, false)
+		s.vpn.watchdogMu.Lock()
+		wdExited := s.vpn.watchdogDone
+		s.vpn.watchdogMu.Unlock()
+
+		s.stopWatchdog()
+
+		select {
+		case <-wdExited:
+		default:
+			t.Fatalf("iteration %d: watchdog goroutine still alive after stopWatchdog() returned", i)
+		}
+	}
+}
+
+
+type noopProxyManager struct{}
+
+func (noopProxyManager) SetUserDataDir(string)       {}
+func (noopProxyManager) SetSystemProxy(string) error { return nil }
+func (noopProxyManager) RestoreSystemProxy() error   { return nil }
+func (noopProxyManager) RecoverSystemProxy(string) error { return nil }
+
+type noopDNSManager struct{}
+
+func (noopDNSManager) FlushCache() error { return nil }
+
+type noopWatchdogFirewallManager struct{}
+
+func (noopWatchdogFirewallManager) EnableKillSwitch(string) error  { return nil }
+func (noopWatchdogFirewallManager) DisableKillSwitch() error       { return nil }
+func (noopWatchdogFirewallManager) RecoverKillSwitch(string) error { return nil }
+func (noopWatchdogFirewallManager) RulesPresent() bool             { return false }
+
+type isolatedWatchdogPlatform struct {
+	platform.Platform
+}
+
+func (p *isolatedWatchdogPlatform) Proxy() platform.ProxyManager       { return noopProxyManager{} }
+func (p *isolatedWatchdogPlatform) Firewall() platform.FirewallManager { return noopWatchdogFirewallManager{} }
+func (p *isolatedWatchdogPlatform) DNS() platform.DNSManager           { return noopDNSManager{} }
+
+type mockCoreController struct {
+	running   atomic.Bool
+	startErr  error
+	stopErr   error
+	starts    atomic.Int32
+	stops     atomic.Int32
+	startHook func()
+	onStart   chan struct{}
+}
+
+func (m *mockCoreController) Start(_ string, _ sclog.PlatformWriter) error {
+	m.starts.Add(1)
+	if m.startHook != nil {
+		m.startHook()
+	}
+	if m.onStart != nil {
+		select {
+		case m.onStart <- struct{}{}:
+		default:
+		}
+	}
+	if m.startErr != nil {
+		return m.startErr
+	}
+	m.running.Store(true)
+	return nil
+}
+
+func (m *mockCoreController) Stop() error {
+	m.stops.Add(1)
+	m.running.Store(false)
+	return m.stopErr
+}
+
+func (m *mockCoreController) IsRunning() bool {
+	return m.running.Load()
+}
+
+func setupIsolatedWatchdogService(t *testing.T, links ...string) (*AppService, *mockCoreController) {
+	t.Helper()
+	origPlat := platform.Current()
+	platform.SetCurrent(&isolatedWatchdogPlatform{Platform: origPlat})
+	t.Cleanup(func() {
+		platform.SetCurrent(origPlat)
+	})
+
+	s := serviceWithSubs(t, links...)
+	mock := &mockCoreController{}
+	s.testCore = mock
+	return s, mock
+}
+
+func closedLocalAddr(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	return addr
+}
+
+func withFastWatchdogTimings(t *testing.T, proxyAddr string) {
+	t.Helper()
+	origInit := watchdogInitDelay
+	origTick := watchdogProbeTick
+	origDial := watchdogDialTimeout
+	origAddr := watchdogProxyAddr
+
+	watchdogInitDelay = 5 * time.Millisecond
+	watchdogProbeTick = 10 * time.Millisecond
+	watchdogDialTimeout = 200 * time.Millisecond
+	watchdogProxyAddr = proxyAddr
+
+	t.Cleanup(func() {
+		watchdogInitDelay = origInit
+		watchdogProbeTick = origTick
+		watchdogDialTimeout = origDial
+		watchdogProxyAddr = origAddr
+	})
+}
+
+func TestRunWatchdogReconnectNoSelfDeadlock(t *testing.T) {
+	live, closeLn := listener(t)
+	defer closeLn()
+
+	s, mock := setupIsolatedWatchdogService(t, live)
+	mock.onStart = make(chan struct{}, 8)
+	withFastWatchdogTimings(t, closedLocalAddr(t))
+
+	res := s.StartXray(live, "", false)
+	if ok, _ := res["success"].(bool); !ok {
+		t.Fatalf("StartXray failed: %v", res)
+	}
+	<-mock.onStart
+
+	// Wait for runWatchdog to detect 3 failed proxy probes and perform reconnect via startCore.
+	select {
+	case <-mock.onStart:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for watchdog reconnect (possible self-deadlock)")
+	}
+
+	// StopXray must acquire lifecycleCh and terminate cleanly without deadlocking.
+	stopDone := make(chan map[string]interface{}, 1)
+	go func() {
+		stopDone <- s.StopXray()
+	}()
+
+	select {
+	case stopRes := <-stopDone:
+		if ok, _ := stopRes["success"].(bool); !ok {
+			t.Fatalf("StopXray after watchdog reconnect failed: %v", stopRes)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("StopXray deadlocked after watchdog reconnect")
+	}
+}
+
+func TestRunWatchdogClearsSessionStateOnStartCoreFailure(t *testing.T) {
+	live, closeLn := listener(t)
+	defer closeLn()
+
+	s, mock := setupIsolatedWatchdogService(t, live)
+	mock.onStart = make(chan struct{}, 8)
+	withFastWatchdogTimings(t, closedLocalAddr(t))
+
+	res := s.StartXray(live, "", false)
+	if ok, _ := res["success"].(bool); !ok {
+		t.Fatalf("StartXray failed: %v", res)
+	}
+	<-mock.onStart
+
+	// Next startCore call from watchdog will fail.
+	mock.startErr = errors.New("simulated core failure")
+
+	s.vpn.watchdogMu.Lock()
+	wdDone := s.vpn.watchdogDone
+	s.vpn.watchdogMu.Unlock()
+
+	select {
+	case <-wdDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for watchdog to exit on startCore failure")
+	}
+
+	s.vpn.stateMu.Lock()
+	active := s.vpn.activeServerLink
+	tagMap := s.vpn.serverLinkToTag
+	cancelMon := s.vpn.cancelMonitor
+	s.vpn.stateMu.Unlock()
+
+	if active != "" {
+		t.Errorf("activeServerLink = %q, want empty after failure", active)
+	}
+	if tagMap != nil {
+		t.Errorf("serverLinkToTag = %v, want nil after failure", tagMap)
+	}
+	if cancelMon != nil {
+		t.Errorf("cancelMonitor was not cleared after failure")
+	}
+	if st := s.getVPNState(); st != VPNStateDisconnected {
+		t.Errorf("state = %v, want Disconnected", st)
+	}
+}
+
+func TestSwitchToLiveServerRejectsStaleEpochAfterSwitchServer(t *testing.T) {
+	live, closeLn := listener(t)
+	defer closeLn()
+
+	dead := "vless://00000000-0000-0000-0000-000000000001@127.0.0.1:1?type=tcp#dead"
+	userChoice := "vless://00000000-0000-0000-0000-000000000002@127.0.0.1:2?type=tcp#choice"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	s, _ := setupIsolatedWatchdogService(t, dead, live, userChoice)
+	s.setVPNState(VPNStateConnected)
+	s.vpn.stateMu.Lock()
+	s.vpn.clashAddr = strings.TrimPrefix(srv.URL, "http://")
+	s.vpn.clashSecret = "sec"
+	s.vpn.activeServerLink = dead
+	s.vpn.serverLinkToTag = map[string]string{dead: "dead", live: "live", userChoice: "choice"}
+	s.vpn.stateMu.Unlock()
+
+	s.vpn.watchdogMu.Lock()
+	s.vpn.watchdogLink = dead
+	s.watchdogEpoch = 1
+	s.vpn.watchdogMu.Unlock()
+
+	s.vpn.watchdogMu.Lock()
+	staleEpoch := s.watchdogEpoch
+	s.vpn.watchdogMu.Unlock()
+
+	swRes := s.SwitchServer(userChoice)
+	if ok, _ := swRes["success"].(bool); !ok {
+		t.Fatalf("SwitchServer failed: %v", swRes)
+	}
+
+	s.vpn.watchdogMu.Lock()
+	newEpoch := s.watchdogEpoch
+	wdLink := s.vpn.watchdogLink
+	s.vpn.watchdogMu.Unlock()
+
+	if newEpoch == staleEpoch {
+		t.Fatal("SwitchServer did not increment watchdogEpoch")
+	}
+	if wdLink != userChoice {
+		t.Fatalf("watchdogLink = %q, want %q", wdLink, userChoice)
+	}
+}
+
+func TestRestartXrayAndWatchdogSerialization(t *testing.T) {
+	live, closeLn := listener(t)
+	defer closeLn()
+
+	s, mock := setupIsolatedWatchdogService(t, live)
+	mock.onStart = make(chan struct{}, 16)
+	withFastWatchdogTimings(t, closedLocalAddr(t))
+
+	if res := s.StartXray(live, "", false); res["success"] != true {
+		t.Fatalf("StartXray failed: %v", res)
+	}
+	<-mock.onStart
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 3; i++ {
+			res := s.RestartXray(live, "", false)
+			if res["success"] != true {
+				t.Errorf("RestartXray iteration %d failed: %v", i, res)
+				return
+			}
+		}
+	}()
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("RestartXray deadlocked against watchdog")
+	}
+
+	if res := s.StopXray(); res["success"] != true {
+		t.Fatalf("StopXray failed: %v", res)
 	}
 }

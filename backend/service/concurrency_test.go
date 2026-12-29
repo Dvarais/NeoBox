@@ -85,10 +85,10 @@ func TestConcurrentAccessDoesNotDeadlock(t *testing.T) {
 		// Readers of the same file.
 		run(func(int) { s.GetSubscriptions() })
 		// The tray path in isolation: fileMu then trayMu.
-		run(func(int) { s.RebuildTrayServers() })
+		run(func(int) { s.rebuildTrayServers() })
 		// Tray-only state.
 		run(func(int) {
-			s.SetWindowVisible(true)
+			s.setWindowVisible(true)
 			s.NotifyWindowHidden()
 			s.setTrayStatus("tray.status.disconnected")
 		})
@@ -99,9 +99,9 @@ func TestConcurrentAccessDoesNotDeadlock(t *testing.T) {
 		})
 		// Session state under stateMu.
 		run(func(int) {
-			s.SetQuitting(false)
-			s.IsQuitting()
-			s.StopAutoUpdateScheduler()
+			s.setQuitting(false)
+			s.isQuitting()
+			s.stopAutoUpdateScheduler()
 		})
 		// The Connections view's poll: another stateMu reader, and the one that
 		// runs once a second for as long as the view is open.

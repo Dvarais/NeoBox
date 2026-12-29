@@ -3,12 +3,16 @@
 package service
 
 import (
+	"encoding/binary"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 // The snapshot has to describe the machine it was taken on: our own process
@@ -59,8 +63,11 @@ func TestProcessTreeReachesGrandchildren(t *testing.T) {
 	child := uint32(cmd.Process.Pid)
 
 	// Give the shell a moment to spawn ping.
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+	for {
 		children, _, _, err := processTree()
 		if err != nil {
 			t.Fatalf("processTree: %v", err)
@@ -72,9 +79,12 @@ func TestProcessTreeReachesGrandchildren(t *testing.T) {
 			}
 			return
 		}
-		time.Sleep(100 * time.Millisecond)
+		select {
+		case <-timer.C:
+			t.Skip("the helper never spawned a grandchild in time")
+		case <-ticker.C:
+		}
 	}
-	t.Skip("the helper never spawned a grandchild in time")
 }
 
 // descendants mirrors the walk in terminateWebViewChildren, so the traversal
@@ -190,5 +200,113 @@ func TestTerminatePIDOnADeadProcess(t *testing.T) {
 	// error for a process that is simply not there any more.
 	if err := terminatePID(pid); err != nil {
 		t.Logf("terminatePID on a reaped PID returned: %v", err)
+	}
+}
+
+func TestDecodeCommandLineBufferBounds(t *testing.T) {
+	// 1. Buffer smaller than NTUnicodeString header must return error.
+	if _, err := decodeCommandLineBuffer(make([]byte, 4)); err == nil {
+		t.Fatal("expected error for buffer smaller than NTUnicodeString")
+	}
+
+	// 2. Odd us.Length must return error.
+	headerSize := int(unsafe.Sizeof(windows.NTUnicodeString{}))
+	buf := make([]byte, headerSize+8)
+	us := (*windows.NTUnicodeString)(unsafe.Pointer(&buf[0]))
+	us.Buffer = (*uint16)(unsafe.Pointer(&buf[headerSize]))
+	us.Length = 3 // odd byte length
+	us.MaximumLength = 8
+	if _, err := decodeCommandLineBuffer(buf); err == nil {
+		t.Fatal("expected error for odd UNICODE_STRING.Length")
+	}
+
+	// 3. us.Length exceeding remaining buffer must return error.
+	us.Length = 100
+	if _, err := decodeCommandLineBuffer(buf); err == nil {
+		t.Fatal("expected error when us.Length exceeds buffer bounds")
+	}
+
+	// 4. Valid UTF-16 payload without trailing NUL must decode strictly within us.Length.
+	us.Length = 4 // 2 UTF-16 chars: "ab"
+	us.MaximumLength = 4
+	binary.LittleEndian.PutUint16(buf[headerSize:], 'a')
+	binary.LittleEndian.PutUint16(buf[headerSize+2:], 'b')
+	binary.LittleEndian.PutUint16(buf[headerSize+4:], 'X')
+	got, err := decodeCommandLineBuffer(buf)
+	if err != nil {
+		t.Fatalf("unexpected error on valid buffer: %v", err)
+	}
+	if got != "ab" {
+		t.Fatalf("expected %q bounded by us.Length, got %q", "ab", got)
+	}
+}
+
+func TestHasLiveNeoBoxAncestor(t *testing.T) {
+	const selfPID = uint32(100)
+
+	cases := []struct {
+		name    string
+		pid     uint32
+		selfExe string
+		parents map[uint32]uint32
+		names   map[uint32]string
+		want    bool
+	}{
+		{
+			name:    "direct NeoBox.exe parent",
+			pid:     200,
+			selfExe: "NeoBox.exe",
+			parents: map[uint32]uint32{200: 150},
+			names:   map[uint32]string{150: "NeoBox.exe", 200: webViewProcessName},
+			want:    true,
+		},
+		{
+			name:    "transitive GPU child of live msedgewebview2 under NeoBox.exe",
+			pid:     300,
+			selfExe: "Other.exe",
+			parents: map[uint32]uint32{300: 200, 200: 150},
+			names:   map[uint32]string{150: "NeoBox.exe", 200: webViewProcessName, 300: webViewProcessName},
+			want:    true,
+		},
+		{
+			name:    "matches os.Executable normalized without .exe suffix",
+			pid:     300,
+			selfExe: "CustomHost",
+			parents: map[uint32]uint32{300: 200, 200: 150},
+			names:   map[uint32]string{150: "customhost.exe", 200: webViewProcessName, 300: webViewProcessName},
+			want:    true,
+		},
+		{
+			name:    "cycle in parent map terminates without infinite loop",
+			pid:     300,
+			selfExe: "NeoBox.exe",
+			parents: map[uint32]uint32{300: 200, 200: 300},
+			names:   map[uint32]string{200: webViewProcessName, 300: webViewProcessName},
+			want:    false,
+		},
+		{
+			name:    "dead ancestor not in live names map is orphan",
+			pid:     300,
+			selfExe: "NeoBox.exe",
+			parents: map[uint32]uint32{300: 200, 200: 999},
+			names:   map[uint32]string{200: webViewProcessName, 300: webViewProcessName},
+			want:    false,
+		},
+		{
+			name:    "PID reuse matching self is treated as orphan",
+			pid:     300,
+			selfExe: "NeoBox.exe",
+			parents: map[uint32]uint32{300: 200, 200: selfPID},
+			names:   map[uint32]string{selfPID: "NeoBox.exe", 200: webViewProcessName, 300: webViewProcessName},
+			want:    false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := hasLiveNeoBoxAncestor(tc.pid, selfPID, tc.selfExe, tc.parents, tc.names); got != tc.want {
+				t.Fatalf("hasLiveNeoBoxAncestor() = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }

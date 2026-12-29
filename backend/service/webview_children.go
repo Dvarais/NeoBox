@@ -64,7 +64,7 @@ func terminateWebViewChildren() {
 
 	children, _, names, err := processTree()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "[webview] could not enumerate processes: %v\n", err)
+		logPackage("", "WARN", "webview", "could not enumerate processes: %v", err)
 		return
 	}
 
@@ -90,14 +90,14 @@ func terminateWebViewChildren() {
 				continue
 			}
 			if err := terminatePID(child); err != nil {
-				fmt.Fprintf(os.Stderr, "[webview] could not terminate %d: %v\n", child, err)
+				logPackage("", "WARN", "webview", "could not terminate %d: %v", child, err)
 				continue
 			}
 			killed++
 		}
 	}
 	if killed > 0 {
-		fmt.Printf("[webview] terminated %d leftover WebView2 process(es)\n", killed)
+		logPackage("", "INFO", "webview", "terminated %d leftover WebView2 process(es)", killed)
 	}
 }
 
@@ -122,12 +122,12 @@ func SweepOrphanedWebViews(userDataDir string) {
 	}
 	children, parents, names, err := processTree()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "[webview] could not enumerate processes: %v\n", err)
+		logPackage(userDataDir, "WARN", "webview", "could not enumerate processes: %v", err)
 		return
 	}
 
 	self := uint32(os.Getpid())
-	selfExe := filepath.Base(os.Args[0])
+	selfExe := currentExeBaseName()
 
 	// Compare case-insensitively on a cleaned path: the folder reaches the
 	// command line through WebView2 and comes back spelled its way, not ours.
@@ -138,14 +138,11 @@ func SweepOrphanedWebViews(userDataDir string) {
 		if pid == 0 || !strings.EqualFold(name, webViewProcessName) {
 			continue
 		}
-		// If the parent process is alive and is a running NeoBox process other than self,
-		// do not terminate its WebView2 (which would kill the active NeoBox session).
-		if parentPid, hasParent := parents[pid]; hasParent && parentPid != self {
-			if parentName, parentAlive := names[parentPid]; parentAlive {
-				if strings.EqualFold(parentName, "NeoBox.exe") || strings.EqualFold(parentName, selfExe) {
-					continue
-				}
-			}
+		// Walk the parent chain transitively so GPU/renderer child processes of a
+		// live msedgewebview2.exe owned by another running NeoBox.exe are not
+		// misclassified as orphans.
+		if hasLiveNeoBoxAncestor(pid, self, selfExe, parents, names) {
+			continue
 		}
 
 		cmdline, err := processCommandLine(pid)
@@ -175,7 +172,51 @@ func SweepOrphanedWebViews(userDataDir string) {
 			killed++
 		}
 	}
-	fmt.Printf("[webview] cleared %d leftover WebView2 process(es) from a previous session\n", killed)
+	logPackage(userDataDir, "INFO", "webview", "cleared %d leftover WebView2 process(es) from a previous session", killed)
+}
+
+func currentExeBaseName() string {
+	if exePath, err := os.Executable(); err == nil && exePath != "" {
+		return filepath.Base(exePath)
+	}
+	if len(os.Args) > 0 {
+		return filepath.Base(os.Args[0])
+	}
+	return ""
+}
+
+func normalizeExeName(name string) string {
+	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(name)), ".exe")
+}
+
+func isNeoBoxExeName(name, selfExe string) bool {
+	norm := normalizeExeName(name)
+	if norm == "" {
+		return false
+	}
+	if norm == "neobox" {
+		return true
+	}
+	selfNorm := normalizeExeName(selfExe)
+	return selfNorm != "" && norm == selfNorm
+}
+
+func hasLiveNeoBoxAncestor(pid, self uint32, selfExe string, parents map[uint32]uint32, names map[uint32]string) bool {
+	visited := map[uint32]bool{pid: true}
+	curr := pid
+	for {
+		parentPid, hasParent := parents[curr]
+		if !hasParent || parentPid == 0 || visited[parentPid] {
+			return false
+		}
+		visited[parentPid] = true
+		if parentPid != self {
+			if parentName, alive := names[parentPid]; alive && isNeoBoxExeName(parentName, selfExe) {
+				return true
+			}
+		}
+		curr = parentPid
+	}
 }
 
 // descendantsOf returns every process below root, deepest last.
@@ -229,8 +270,32 @@ func processCommandLine(pid uint32) (string, error) {
 	}
 
 	// The buffer holds a UNICODE_STRING whose Buffer points into it.
+	return decodeCommandLineBuffer(buf)
+}
+
+func decodeCommandLineBuffer(buf []byte) (string, error) {
+	headerSize := int(unsafe.Sizeof(windows.NTUnicodeString{}))
+	if len(buf) < headerSize {
+		return "", fmt.Errorf("command line buffer too small (%d < %d)", len(buf), headerSize)
+	}
 	us := (*windows.NTUnicodeString)(unsafe.Pointer(&buf[0]))
-	return windows.UTF16PtrToString(us.Buffer), nil
+	if us.Length == 0 || us.Buffer == nil {
+		return "", nil
+	}
+	if us.Length%2 != 0 {
+		return "", fmt.Errorf("invalid odd UNICODE_STRING byte length %d", us.Length)
+	}
+
+	bufStart := uintptr(unsafe.Pointer(&buf[0]))
+	bufEnd := bufStart + uintptr(len(buf))
+	strPtr := uintptr(unsafe.Pointer(us.Buffer))
+	if strPtr < bufStart || strPtr > bufEnd || uintptr(us.Length) > bufEnd-strPtr {
+		return "", fmt.Errorf("UNICODE_STRING payload out of buffer bounds (len=%d, buf=%d)", us.Length, len(buf))
+	}
+
+	offset := int(strPtr - bufStart)
+	u16 := unsafe.Slice((*uint16)(unsafe.Pointer(&buf[offset])), int(us.Length)/2)
+	return windows.UTF16ToString(u16), nil
 }
 
 var (

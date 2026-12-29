@@ -175,3 +175,21 @@ func TestCoreManager_Start_EmptyConfig(t *testing.T) {
 		t.Fatal("expected error for empty config")
 	}
 }
+
+
+func TestCoreManager_Stop_InvokesWarnLoggerOnCloseError(t *testing.T) {
+	mgr := NewCoreManager()
+	var logged string
+	mgr.SetWarnLogger(func(format string, args ...interface{}) {
+		logged = format
+	})
+	mock := &mockBoxInstance{closeErr: errors.New("wintun driver busy")}
+	mgr.setInstanceForTest(mock, func() {})
+
+	if err := mgr.Stop(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if logged == "" {
+		t.Fatal("expected warn logger to be called on Close() error")
+	}
+}

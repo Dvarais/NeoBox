@@ -8,7 +8,6 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestPingServer_ClashAPIFastPath(t *testing.T) {
@@ -29,13 +28,13 @@ func TestPingServer_ClashAPIFastPath(t *testing.T) {
 	addr := strings.TrimPrefix(srv.URL, "http://")
 	s := &AppService{}
 	s.setVPNState(VPNStateConnected)
-	s.stateMu.Lock()
-	s.clashAddr = addr
-	s.clashSecret = "secret-xyz"
-	s.serverLinkToTag = map[string]string{
+	s.vpn.stateMu.Lock()
+	s.vpn.clashAddr = addr
+	s.vpn.clashSecret = "secret-xyz"
+	s.vpn.serverLinkToTag = map[string]string{
 		link: tag,
 	}
-	s.stateMu.Unlock()
+	s.vpn.stateMu.Unlock()
 
 	delay := s.PingServer(link)
 	if delay != 35 {
@@ -75,33 +74,29 @@ func TestTestServerSpeed_NoServerSpecified(t *testing.T) {
 }
 
 func TestMeasureActiveConnectionSpeed_DirectServer(t *testing.T) {
-	// 100 KB payload
+	// 100 KB payload served through a local HTTP proxy endpoint so
+	// measureSpeedWithProxy exercises the real proxy transport and Mbps calculation.
 	payload := make([]byte, 100*1024)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(payload)))
-		w.Write(payload)
+		_, _ = w.Write(payload)
 	}))
-	defer srv.Close()
+	defer proxySrv.Close()
 
-	// Direct measurement without proxy using custom testURL and 0 proxy port
-	// Test standard HTTP client throughput calculation
 	s := &AppService{}
 	ctx := context.Background()
+	proxyAddr := strings.TrimPrefix(proxySrv.URL, "http://")
 
-	// Direct test via standard http client to verify throughput math
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL, nil)
+	mbps, err := s.measureSpeedWithProxy(ctx, proxyAddr, "http://speedtest.invalid/100kb", int64(len(payload)))
 	if err != nil {
-		t.Fatalf("NewRequestWithContext failed: %v", err)
+		t.Fatalf("measureSpeedWithProxy failed: %v", err)
 	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatalf("Do failed: %v", err)
+	if mbps <= 0 {
+		t.Fatalf("expected positive Mbps measurement, got %f", mbps)
 	}
-	defer resp.Body.Close()
 
 	res := s.TestServerSpeed("invalid-link://test")
-	// Expected to fail cleanly with invalid link
 	if res.Success != false {
 		t.Errorf("expected success: false for invalid link, got %v", res)
 	}
@@ -151,32 +146,41 @@ func TestServerSpeedPayload_JSON(t *testing.T) {
 
 func TestStreamTraffic_UsesClashAddr(t *testing.T) {
 	var receivedPath string
+	gotSample := make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		receivedPath = r.URL.Path
 		w.Header().Set("Content-Type", "application/json")
-		// Write one sample and flush
-		w.Write([]byte(`{"up": 100, "down": 200}` + "\n"))
+		_, _ = w.Write([]byte(`{"up": 100, "down": 200}` + "\n"))
 		if f, ok := w.(http.Flusher); ok {
 			f.Flush()
 		}
+		select {
+		case <-gotSample:
+		default:
+			close(gotSample)
+		}
+		<-ctx.Done()
 	}))
 	defer srv.Close()
 
 	s := &AppService{}
-	s.stateMu.Lock()
-	s.clashAddr = strings.TrimPrefix(srv.URL, "http://")
-	s.stateMu.Unlock()
+	s.vpn.stateMu.Lock()
+	s.vpn.clashAddr = strings.TrimPrefix(srv.URL, "http://")
+	s.vpn.stateMu.Unlock()
 
-	ctx, cancel := context.WithCancel(context.Background())
-	// Cancel after a short moment so streamTraffic finishes
+	errCh := make(chan error, 1)
 	go func() {
-		time.Sleep(50 * time.Millisecond)
-		cancel()
+		errCh <- s.streamTraffic(ctx)
 	}()
 
-	_ = s.streamTraffic(ctx)
+	<-gotSample
+	cancel()
+	<-errCh
 
 	if receivedPath != "/traffic" {
-		t.Errorf("expected request to /traffic on s.clashAddr, got %q", receivedPath)
+		t.Errorf("expected request to /traffic on clashAddr, got %q", receivedPath)
 	}
 }

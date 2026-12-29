@@ -2,10 +2,10 @@ package service
 
 import (
 	"fmt"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"NeoBox/backend/core"
 	"NeoBox/backend/storage"
@@ -42,8 +42,8 @@ func TestVPNStateMachine_ConcurrentStart_ReentrancyBlocked(t *testing.T) {
 	}
 
 	// Initially Disconnected
-	if s.GetVPNState() != VPNStateDisconnected {
-		t.Fatalf("expected initial state Disconnected, got %v", s.GetVPNState())
+	if s.getVPNState() != VPNStateDisconnected {
+		t.Fatalf("expected initial state Disconnected, got %v", s.getVPNState())
 	}
 
 	const callers = 10
@@ -74,8 +74,8 @@ func TestVPNStateMachine_ConcurrentStart_ReentrancyBlocked(t *testing.T) {
 	}
 
 	// After failed start (invalid link), state must reset back to Disconnected
-	if s.GetVPNState() != VPNStateDisconnected {
-		t.Fatalf("expected state to reset to Disconnected after failed start, got %v", s.GetVPNState())
+	if s.getVPNState() != VPNStateDisconnected {
+		t.Fatalf("expected state to reset to Disconnected after failed start, got %v", s.getVPNState())
 	}
 }
 
@@ -110,8 +110,8 @@ func TestVPNStateMachine_ConcurrentStop_Idempotent(t *testing.T) {
 	wg.Wait()
 
 	// Final state must be Disconnected
-	if s.GetVPNState() != VPNStateDisconnected {
-		t.Fatalf("expected final state Disconnected, got %v", s.GetVPNState())
+	if s.getVPNState() != VPNStateDisconnected {
+		t.Fatalf("expected final state Disconnected, got %v", s.getVPNState())
 	}
 
 	// Calling StopXray on already Disconnected should succeed idempotently
@@ -140,8 +140,8 @@ func TestVPNStateMachine_StopWhileConnecting(t *testing.T) {
 		t.Fatalf("expected StopXray while Connecting to succeed, got %v", res)
 	}
 
-	if s.GetVPNState() != VPNStateDisconnected {
-		t.Fatalf("expected state Disconnected after StopXray, got %v", s.GetVPNState())
+	if s.getVPNState() != VPNStateDisconnected {
+		t.Fatalf("expected state Disconnected after StopXray, got %v", s.getVPNState())
 	}
 }
 
@@ -164,7 +164,7 @@ func TestVPNStateMachine_RapidToggleRace(t *testing.T) {
 		defer wg.Done()
 		for i := 0; i < iters; i++ {
 			_ = s.StartXray("invalid-link", "", false)
-			time.Sleep(time.Millisecond)
+			runtime.Gosched()
 		}
 	}()
 
@@ -172,14 +172,14 @@ func TestVPNStateMachine_RapidToggleRace(t *testing.T) {
 		defer wg.Done()
 		for i := 0; i < iters; i++ {
 			_ = s.StopXray()
-			time.Sleep(time.Millisecond)
+			runtime.Gosched()
 		}
 	}()
 
 	wg.Wait()
 
 	// Must never deadlock and final state must be valid
-	finalState := s.GetVPNState()
+	finalState := s.getVPNState()
 	if finalState != VPNStateDisconnected && finalState != VPNStateConnected {
 		t.Fatalf("expected clean end state Disconnected or Connected, got %v", finalState)
 	}

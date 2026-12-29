@@ -3,41 +3,44 @@
 package windows
 
 import (
-	"time"
+	"os"
+	"path/filepath"
 
 	"NeoBox/backend/security"
 )
 
-type SecurityManager struct{}
-
-func (s *SecurityManager) Init(userDataDir string) error         { return security.InitEncryption(userDataDir) }
-func (s *SecurityManager) Encrypt(plain []byte) ([]byte, error) { return security.Encrypt(plain) }
-func (s *SecurityManager) Decrypt(cipher []byte) ([]byte, error) { return security.Decrypt(cipher) }
-
 type FirewallManager struct{}
 
-func (f *FirewallManager) EnableKillSwitch(serverHost string) error { return security.EnableKillSwitch(serverHost) }
-func (f *FirewallManager) DisableKillSwitch() error                 { return security.DisableKillSwitch() }
-func (f *FirewallManager) RecoverKillSwitch(dir string)             {}
+func (f *FirewallManager) EnableKillSwitch(serverHost string) error {
+	return security.EnableKillSwitch(serverHost)
+}
 
-type ProxyManager struct{}
+func (f *FirewallManager) DisableKillSwitch() error {
+	return security.DisableKillSwitch()
+}
 
-func (m *ProxyManager) SetSystemProxy(addr string) error { return nil }
-func (m *ProxyManager) RestoreSystemProxy() error        { return nil }
-func (m *ProxyManager) RecoverSystemProxy(dir string)    {}
+func (f *FirewallManager) RulesPresent() bool {
+	return security.KillSwitchRulesPresent()
+}
+
+func (f *FirewallManager) RecoverKillSwitch(dir string) error {
+	marker := filepath.Join(dir, "killswitch.active")
+	if _, err := os.Stat(marker); err != nil {
+		return nil
+	}
+	if err := security.DisableKillSwitch(); err != nil {
+		return err
+	}
+	_ = os.Remove(marker)
+	return nil
+}
 
 type PrivilegeManager struct{}
 
-func (m *PrivilegeManager) CanRunTUN() bool           { return IsElevated() }
+func (m *PrivilegeManager) CanRunTUN() bool            { return IsElevated() }
 func (m *PrivilegeManager) CanConfigureFirewall() bool { return IsElevated() }
 func (m *PrivilegeManager) PrivilegeHelpMessage() string {
 	return "Требуются права администратора Windows для настройки TUN и брандмауэра."
-}
-
-type Prober struct{}
-
-func (p *Prober) Ping(host string, timeout time.Duration) int {
-	return -1
 }
 
 type LifecycleManager struct{}

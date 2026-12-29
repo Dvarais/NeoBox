@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 )
 
 const (
@@ -40,6 +42,7 @@ func machineProtectWithSecret(data []byte, secret string) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to derive key: %w", err)
 	}
+	defer zeroBytes(key)
 
 	block, err := aes.NewCipher(key)
 	if err != nil {
@@ -102,6 +105,7 @@ func machineUnprotectWithSecret(data []byte, secret string) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to derive key: %w", err)
 	}
+	defer zeroBytes(key)
 
 	block, err := aes.NewCipher(key)
 	if err != nil {
@@ -119,5 +123,51 @@ func machineUnprotectWithSecret(data []byte, secret string) ([]byte, error) {
 	}
 
 	return plaintext, nil
+}
+
+func resolveVaultSaltDir(dataDir, xdgConfigHome, home string) string {
+	if dataDir != "" {
+		return dataDir
+	}
+	if xdgConfigHome != "" {
+		return filepath.Join(xdgConfigHome, "neobox")
+	}
+	if home != "" {
+		return filepath.Join(home, ".config", "neobox")
+	}
+	return ""
+}
+
+// loadOrCreateVaultEntropy reads the per-user vault entropy salt or atomically
+// creates a new one. Write failures are always surfaced so an unsaved salt is
+// never mixed into key derivation.
+func loadOrCreateVaultEntropy(saltDir string) ([]byte, error) {
+	if saltDir == "" {
+		return nil, errors.New("vault entropy directory is empty")
+	}
+	saltPath := filepath.Join(saltDir, ".vault_entropy")
+	salt, err := os.ReadFile(saltPath)
+	if err == nil {
+		if len(salt) >= 16 {
+			return salt, nil
+		}
+		if len(salt) > 0 {
+			return nil, fmt.Errorf("vault entropy %s is truncated (%d bytes)", saltPath, len(salt))
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, fmt.Errorf("read vault entropy %s: %w", saltPath, err)
+	}
+
+	if err := os.MkdirAll(saltDir, 0700); err != nil {
+		return nil, fmt.Errorf("create vault entropy dir %s: %w", saltDir, err)
+	}
+	rnd := make([]byte, 32)
+	if _, err := io.ReadFull(rand.Reader, rnd); err != nil {
+		return nil, fmt.Errorf("generate vault entropy: %w", err)
+	}
+	if err := writeKeyAtomic(saltPath, rnd); err != nil {
+		return nil, fmt.Errorf("persist vault entropy %s: %w", saltPath, err)
+	}
+	return rnd, nil
 }
 

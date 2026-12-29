@@ -101,7 +101,13 @@ func main() {
 	// made here — before the tray icon, the window and the core manager exist,
 	// and before NewAppService tries a kill-switch recovery that needs the very
 	// rights we are about to ask for.
-	mutexHandle, relaunched := relaunchElevatedIfNeeded(userDataDir, mutexHandle)
+	mutexHandle, relaunched, alreadyAfterDecline := relaunchElevatedIfNeeded(userDataDir, mutexHandle)
+	if alreadyAfterDecline {
+		fmt.Println("Another NeoBox instance is already running. Focusing existing window...")
+		bringExistingInstanceToForeground()
+		security.MarkCleanExit("another instance is running")
+		os.Exit(0)
+	}
 	if relaunched {
 		security.MarkCleanExit("relaunch as administrator")
 		os.Exit(0)
@@ -119,13 +125,14 @@ func main() {
 
 	// 3. Initialize AppService containing Wails bindings
 	appService := service.NewAppService(coreManager, userDataDir)
-	appService.SetMutexHandle(mutexHandle)
+	host := service.NewRuntimeHost(appService)
+	host.SetMutexHandle(mutexHandle)
 	// Close whatever handle the service holds at that point, not the value read
 	// here: RequestAdmin releases the mutex for an elevated relaunch and acquires
 	// a fresh one when the UAC prompt is declined, which leaves this variable
 	// naming a handle that no longer exists.
 	defer func() {
-		if h := appService.MutexHandle(); h != 0 {
+		if h := host.MutexHandle(); service.IsValidInstanceHandle(h) {
 			closeInstanceHandle(h)
 		}
 	}()
@@ -134,7 +141,7 @@ func main() {
 	// restores the user's own configuration when NewAppService found a persisted
 	// backup, and otherwise clears the setting only if it still points at NeoBox
 	// — a proxy the user configured themselves is never touched.
-	appService.SetSystemProxy(false)
+	host.SetSystemProxy(false)
 
 	// Read settings to check if we should start minimized (hidden) in tray
 	startHidden := false
@@ -145,7 +152,7 @@ func main() {
 			startHidden = true
 		}
 	}
-	appService.SetWindowVisible(!startHidden)
+	host.SetWindowVisible(!startHidden)
 
 	// Clear any WebView2 process left over from a previous session, before this
 	// one can attach to it.
@@ -163,7 +170,7 @@ func main() {
 
 	// Start system tray immediately before launching the main window/WebView2.
 	// This ensures the tray icon appears instantly, even if the app starts minimized.
-	appService.InitTray(trayIcon, trayIconOff)
+	host.InitTray(trayIcon, trayIconOff)
 
 	// Create application with custom modern options
 	err := wails.Run(&options.App{
@@ -196,11 +203,11 @@ func main() {
 		// теперь одной пары значений: этой строки и --grad-start в style.css.
 		BackgroundColour: &options.RGBA{R: 8, G: 9, B: 9, A: 255},
 		OnStartup: func(ctx context.Context) {
-			appService.SetContext(ctx)
-			appService.StartAutoUpdateScheduler()
+			host.SetContext(ctx)
+			host.StartAutoUpdateScheduler()
 		},
 		OnBeforeClose: func(ctx context.Context) bool {
-			if appService.IsQuitting() {
+			if host.IsQuitting() {
 				return false // Allow closing/quitting
 			}
 			// Hide window instead of closing it, and update tray state
@@ -223,9 +230,6 @@ func main() {
 				service.ExitNow(0)
 			}()
 
-			// Securely wipe encryption keys from memory before shutdown
-			security.SecureWipe()
-
 			// Wait for the clean shutdown instead of firing it off and racing it.
 			//
 			// Quit() is what removes the system proxy and the firewall Kill Switch,
@@ -239,7 +243,7 @@ func main() {
 			// enters a message-loop teardown that can hang. Bounded, not absent.
 			done := make(chan struct{})
 			go func() {
-				appService.Quit()
+				host.Quit()
 				close(done)
 			}()
 			select {
@@ -247,6 +251,10 @@ func main() {
 			case <-time.After(shutdownGrace):
 				fmt.Fprintln(os.Stderr, "[shutdown] clean shutdown did not finish in time; exiting anyway")
 			}
+
+			// Securely wipe encryption keys from memory only after Quit() finishes
+			// reading/persisting state.
+			security.SecureWipe()
 		},
 		Bind: []interface{}{
 			appService,
@@ -256,7 +264,8 @@ func main() {
 
 	if err != nil {
 		println("Error starting NeoBox:", err.Error())
-		appService.Quit()
+		host.Quit()
+		security.SecureWipe()
 	}
 
 	// Not os.Exit and not a plain return: with the tray and WebView2 up, both of

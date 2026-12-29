@@ -2,9 +2,11 @@ package storage
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -220,4 +222,42 @@ func firstBytes(b []byte, n int) []byte {
 		return b
 	}
 	return b[:n]
+}
+
+func TestWriteAtomicConcurrentSamePath(t *testing.T) {
+	dir := initStorage(t)
+	path := filepath.Join(dir, "concurrent.json")
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 16*20)
+	for g := 0; g < 16; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 20; i++ {
+				if err := WriteFile(path, []byte(`{"ok":true}`)); err != nil {
+					errs <- err
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent WriteFile failed: %v", err)
+	}
+}
+
+func TestWriteSecretFailsWhenProtectFileFails(t *testing.T) {
+	dir := initStorage(t)
+	path := filepath.Join(dir, "subscriptions.json")
+
+	orig := protectFileFn
+	t.Cleanup(func() { protectFileFn = orig })
+	protectFileFn = func(string) error { return errors.New("acl failed") }
+
+	if err := WriteSecret(path, []byte(`[{"id":"1"}]`)); err == nil {
+		t.Fatal("expected WriteSecret to fail when ProtectFile fails")
+	}
 }

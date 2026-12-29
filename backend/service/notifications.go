@@ -3,7 +3,6 @@
 package service
 
 import (
-	"fmt"
 	"path/filepath"
 
 	toast "git.sr.ht/~jackmordaunt/go-toast/v2"
@@ -22,7 +21,7 @@ func InitNotifications(userDataDir string) {
 	keyPath := `SOFTWARE\Classes\AppUserModelId\` + neoBoxAppID
 	k, _, err := registry.CreateKey(registry.CURRENT_USER, keyPath, registry.SET_VALUE)
 	if err != nil {
-		fmt.Printf("[notifications] failed to register AppID: %v\n", err)
+		logPackage(userDataDir, "WARN", "notifications", "failed to register AppID: %v", err)
 		return
 	}
 	defer k.Close()
@@ -42,6 +41,6 @@ func sendToast(title, message string) {
 		Body:  message,
 	}
 	if err := n.Push(); err != nil {
-		fmt.Printf("[notifications] toast failed (%q / %q): %v\n", title, message, err)
+		logPackage("", "WARN", "notifications", "toast failed (%q / %q): %v", title, message, err)
 	}
 }

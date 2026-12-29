@@ -670,12 +670,21 @@ func TestBypassRuAddsRuleSets(t *testing.T) {
 	if !ok {
 		t.Fatal("BypassRu did not declare the rule_set sources")
 	}
+	httpClients, ok := cfg["http_clients"].([]map[string]interface{})
+	if !ok || len(httpClients) == 0 {
+		t.Fatal("BypassRu did not declare http_clients")
+	}
+	if httpClients[0]["tag"] != "ruleset-client" || httpClients[0]["detour"] != "proxy" {
+		t.Errorf("ruleset-client = %#v, want tag=ruleset-client detour=proxy", httpClients[0])
+	}
 	for _, set := range sets {
 		// The lists live on a host the bypass exists to reach, so the download
-		// goes through the tunnel. Fetched direct, it failed for every user who
-		// turns the bypass on and the rules never loaded.
-		if got := set["download_detour"]; got != "proxy" {
-			t.Errorf("rule-set %v download_detour = %v, want the proxy outbound", set["tag"], got)
+		// goes through the tunnel via http_client without deprecated download_detour.
+		if _, hasDeprecated := set["download_detour"]; hasDeprecated {
+			t.Errorf("rule-set %v still contains deprecated download_detour", set["tag"])
+		}
+		if got := set["http_client"]; got != "ruleset-client" {
+			t.Errorf("rule-set %v http_client = %v, want ruleset-client", set["tag"], got)
 		}
 		if url, _ := set["url"].(string); !strings.HasSuffix(url, "/"+set["tag"].(string)+".srs") {
 			t.Errorf("rule-set %v is fetched from %q, which is not that list's file", set["tag"], url)
@@ -710,10 +719,19 @@ func TestBypassRuDownloadsWireGuardRuleSetsDirectly(t *testing.T) {
 	if !ok {
 		t.Fatal("BypassRu did not declare the rule_set sources")
 	}
+	httpClients, ok := cfg["http_clients"].([]map[string]interface{})
+	if !ok || len(httpClients) == 0 {
+		t.Fatal("BypassRu did not declare http_clients")
+	}
+	if httpClients[0]["tag"] != "ruleset-client" || httpClients[0]["detour"] != "direct" {
+		t.Errorf("ruleset-client = %#v, want tag=ruleset-client detour=direct", httpClients[0])
+	}
 	for _, set := range sets {
-		if got := set["download_detour"]; got != "direct" {
-			t.Errorf("rule-set %v download_detour = %v; a WireGuard endpoint is not up yet when the router fetches it",
-				set["tag"], got)
+		if _, hasDeprecated := set["download_detour"]; hasDeprecated {
+			t.Errorf("rule-set %v still contains deprecated download_detour", set["tag"])
+		}
+		if got := set["http_client"]; got != "ruleset-client" {
+			t.Errorf("rule-set %v http_client = %v, want ruleset-client", set["tag"], got)
 		}
 	}
 }

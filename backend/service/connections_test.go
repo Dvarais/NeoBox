@@ -421,3 +421,33 @@ func TestCloseConnectionRefusesWhatItCannotSend(t *testing.T) {
 		})
 	}
 }
+
+func TestClashAddressUsesOverrideWhenSet(t *testing.T) {
+	s := &AppService{}
+	if got := s.clashAddress(); got != core.ClashAPIAddr {
+		t.Fatalf("default clashAddress() = %q, want %q", got, core.ClashAPIAddr)
+	}
+
+	s.vpn.stateMu.Lock()
+	s.vpn.clashAddr = "127.0.0.1:41999"
+	s.vpn.stateMu.Unlock()
+
+	if got := s.clashAddress(); got != "127.0.0.1:41999" {
+		t.Fatalf("overridden clashAddress() = %q, want %q", got, "127.0.0.1:41999")
+	}
+}
+
+func TestFetchAndDecodeConnections_ReportsHTTPError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte(`{"message":"clash unavailable"}`))
+	}))
+	defer srv.Close()
+
+	s := &AppService{}
+	addr := strings.TrimPrefix(srv.URL, "http://")
+	_, _, err := s.fetchAndDecodeConnections(context.Background(), addr, "secret")
+	if err == nil || !strings.Contains(err.Error(), "502") {
+		t.Fatalf("expected HTTP 502 error from Clash API, got %v", err)
+	}
+}

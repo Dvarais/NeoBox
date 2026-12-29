@@ -253,7 +253,7 @@ func (s *AppService) SetGlobalHotkeys(enable bool, toggleCombo, showCombo string
 }
 
 // StopGlobalHotkeys stops the hotkey message loop and unregisters all hotkeys thread-safely.
-func (s *AppService) StopGlobalHotkeys() {
+func (s *AppService) stopGlobalHotkeys() {
 	hotkeys.mu.Lock()
 	defer hotkeys.mu.Unlock()
 	s.stopHotkeyLoop()
@@ -274,7 +274,7 @@ func (s *AppService) stopHotkeyLoop() {
 		select {
 		case <-hotkeys.stopped:
 		case <-time.After(2 * time.Second):
-			fmt.Println("[hotkey] message loop did not stop in time")
+			s.logWarn("hotkey", "message loop did not stop in time")
 		}
 	}
 	hotkeys.threadID = 0

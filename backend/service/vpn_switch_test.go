@@ -140,10 +140,10 @@ func TestSwitchServer_LifecycleAndGuards(t *testing.T) {
 
 	// 2. Set connected state, but link not in selector
 	s.setVPNState(VPNStateConnected)
-	s.stateMu.Lock()
-	s.serverLinkToTag = map[string]string{link1: "Node-Alpha"}
-	s.activeServerLink = link1
-	s.stateMu.Unlock()
+	s.vpn.stateMu.Lock()
+	s.vpn.serverLinkToTag = map[string]string{link1: "Node-Alpha"}
+	s.vpn.activeServerLink = link1
+	s.vpn.stateMu.Unlock()
 
 	res = s.SwitchServer(linkNotInSelector)
 	if res["success"] == true || res["hotSwitched"] == true {
@@ -184,15 +184,15 @@ func TestSwitchServer_EndToEndHotSwitch(t *testing.T) {
 	s := serviceWithSubs(t, link1, link2)
 
 	s.setVPNState(VPNStateConnected)
-	s.stateMu.Lock()
-	s.clashSecret = "secret-abc"
-	s.clashAddr = addr
-	s.serverLinkToTag = map[string]string{
+	s.vpn.stateMu.Lock()
+	s.vpn.clashSecret = "secret-abc"
+	s.vpn.clashAddr = addr
+	s.vpn.serverLinkToTag = map[string]string{
 		link1: "Node-Alpha",
 		link2: "Node-Beta",
 	}
-	s.activeServerLink = link1
-	s.stateMu.Unlock()
+	s.vpn.activeServerLink = link1
+	s.vpn.stateMu.Unlock()
 
 	res := s.SwitchServer(link2)
 	if res["success"] != true || res["hotSwitched"] != true {
@@ -209,23 +209,23 @@ func TestSwitchServer_EndToEndHotSwitch(t *testing.T) {
 		t.Errorf("expected DELETE /connections to be called on hot-switch")
 	}
 
-	s.stateMu.Lock()
-	active := s.activeServerLink
-	s.stateMu.Unlock()
+	s.vpn.stateMu.Lock()
+	active := s.vpn.activeServerLink
+	s.vpn.stateMu.Unlock()
 	if active != link2 {
 		t.Errorf("activeServerLink = %s, want %s", active, link2)
 	}
 
-	s.watchdogMu.Lock()
-	wdLink := s.watchdogLink
-	s.watchdogMu.Unlock()
+	s.vpn.watchdogMu.Lock()
+	wdLink := s.vpn.watchdogLink
+	s.vpn.watchdogMu.Unlock()
 	if wdLink != link2 {
 		t.Errorf("watchdogLink = %s, want %s", wdLink, link2)
 	}
 
-	s.fileMu.Lock()
+	s.settings.fileMu.Lock()
 	secrets := s.readSecretSettingsLocked()
-	s.fileMu.Unlock()
+	s.settings.fileMu.Unlock()
 	if secrets["lastSelectedServer"] != link2 {
 		t.Errorf("lastSelectedServer = %v, want %s", secrets["lastSelectedServer"], link2)
 	}
@@ -287,16 +287,16 @@ func TestSwitchServer_AutoServerLink(t *testing.T) {
 	s := serviceWithSubs(t, link1, link2)
 
 	s.setVPNState(VPNStateConnected)
-	s.stateMu.Lock()
-	s.clashSecret = "secret-123"
-	s.clashAddr = addr
-	s.serverLinkToTag = map[string]string{
+	s.vpn.stateMu.Lock()
+	s.vpn.clashSecret = "secret-123"
+	s.vpn.clashAddr = addr
+	s.vpn.serverLinkToTag = map[string]string{
 		link1:               "Node-1",
 		link2:               "Node-2",
 		core.AutoServerLink: core.OutboundAutoTag,
 	}
-	s.activeServerLink = link1
-	s.stateMu.Unlock()
+	s.vpn.activeServerLink = link1
+	s.vpn.stateMu.Unlock()
 
 	// Hot-switch to AutoServerLink
 	res := s.SwitchServer(core.AutoServerLink)
@@ -314,16 +314,16 @@ func TestSwitchServer_AutoServerLink(t *testing.T) {
 		t.Errorf("expected DELETE /connections to be called on hot-switch")
 	}
 
-	s.stateMu.Lock()
-	active := s.activeServerLink
-	s.stateMu.Unlock()
+	s.vpn.stateMu.Lock()
+	active := s.vpn.activeServerLink
+	s.vpn.stateMu.Unlock()
 	if active != core.AutoServerLink {
 		t.Errorf("activeServerLink = %s, want %s", active, core.AutoServerLink)
 	}
 
-	s.watchdogMu.Lock()
-	wdLink := s.watchdogLink
-	s.watchdogMu.Unlock()
+	s.vpn.watchdogMu.Lock()
+	wdLink := s.vpn.watchdogLink
+	s.vpn.watchdogMu.Unlock()
 	if wdLink != core.AutoServerLink {
 		t.Errorf("watchdogLink = %s, want %s", wdLink, core.AutoServerLink)
 	}
@@ -355,11 +355,11 @@ func TestGetAutoSelectedNode(t *testing.T) {
 
 	// When connected
 	s.setVPNState(VPNStateConnected)
-	s.stateMu.Lock()
-	s.clashSecret = "test-secret"
-	s.clashAddr = addr
-	s.activeServerLink = core.AutoServerLink
-	s.stateMu.Unlock()
+	s.vpn.stateMu.Lock()
+	s.vpn.clashSecret = "test-secret"
+	s.vpn.clashAddr = addr
+	s.vpn.activeServerLink = core.AutoServerLink
+	s.vpn.stateMu.Unlock()
 
 	res = s.GetAutoSelectedNode()
 	if res["running"] != true {
@@ -370,5 +370,53 @@ func TestGetAutoSelectedNode(t *testing.T) {
 	}
 	if res["isAuto"] != true {
 		t.Errorf("expected isAuto: true, got %v", res["isAuto"])
+	}
+}
+
+func TestSwitchServer_AutoServerLink_UpdatesKillSwitch(t *testing.T) {
+	link1 := "vless://00000000-0000-0000-0000-000000000001@1.1.1.1:443?type=tcp#Node-1"
+	link2 := "vless://00000000-0000-0000-0000-000000000002@2.2.2.2:443?type=tcp#Node-2"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	s := serviceWithSubs(t, link1, link2)
+	if !s.SaveSettings(`{"killSwitch":true}`) {
+		t.Fatal("SaveSettings failed")
+	}
+
+	origKS := enableKillSwitchFunc
+	t.Cleanup(func() { enableKillSwitchFunc = origKS })
+
+	var ksCalls []string
+	enableKillSwitchFunc = func(serverHost string) error {
+		ksCalls = append(ksCalls, serverHost)
+		return nil
+	}
+
+	s.setVPNState(VPNStateConnected)
+	s.vpn.stateMu.Lock()
+	s.vpn.clashSecret = "secret-123"
+	s.vpn.clashAddr = strings.TrimPrefix(srv.URL, "http://")
+	s.vpn.serverLinkToTag = map[string]string{
+		link1:               "Node-1",
+		link2:               "Node-2",
+		core.AutoServerLink: core.OutboundAutoTag,
+	}
+	s.vpn.activeServerLink = link1
+	s.vpn.stateMu.Unlock()
+
+	res := s.SwitchServer(core.AutoServerLink)
+	if res["success"] != true {
+		t.Fatalf("SwitchServer(AutoServerLink) failed: %v", res)
+	}
+	if len(ksCalls) == 0 {
+		t.Fatalf("expected Kill Switch to be updated on SwitchServer(AutoServerLink), got 0 calls")
+	}
+	joined := strings.Join(ksCalls, ",")
+	if !strings.Contains(joined, "1.1.1.1") || !strings.Contains(joined, "2.2.2.2") {
+		t.Fatalf("expected Kill Switch to allow all auto candidates (1.1.1.1, 2.2.2.2), got %q", joined)
 	}
 }

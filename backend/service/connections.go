@@ -44,7 +44,8 @@ const (
 	// more would only be bytes we are about to discard. The cap is not
 	// cosmetic — the NAT-PMP flood documented in config.go opened thousands of
 	// connections in seconds, and that is exactly when someone opens this view.
-	maxConnectionRows = 200
+	maxConnectionRows     = 200
+	maxClashResponseBytes = 8 * 1024 * 1024 // 8 MiB safety cap on Clash API payloads
 
 	// clashRequestTimeout bounds a single Clash API call. Finite, unlike the
 	// traffic monitor's client: this request is holding up a UI tick, not
@@ -117,6 +118,7 @@ type ConnectionsPayload struct {
 	Running     bool            `json:"running"`
 	Connections []connectionRow `json:"connections"`
 	Total       int             `json:"total"`
+	Error       string          `json:"error,omitempty"`
 }
 
 // GetConnections returns a snapshot of the connections the core currently has
@@ -128,27 +130,27 @@ func (s *AppService) GetConnections() ConnectionsPayload {
 		Total:       0,
 	}
 
-	// StopXray does not clear clashSecret, so without this gate a stopped
-	// session would keep firing a doomed request every second.
 	if !s.coreManager.IsRunning() {
 		return empty
 	}
 
-	// One lock, taken and released before any I/O: the HTTP call below must not
-	// happen while stateMu is held. See the locking note on AppService.
-	s.stateMu.Lock()
-	secret := s.clashSecret
-	s.stateMu.Unlock()
+	s.vpn.stateMu.Lock()
+	secret := s.vpn.clashSecret
+	s.vpn.stateMu.Unlock()
+	addr := s.clashAddress()
 
 	ctx, cancel := context.WithTimeout(context.Background(), clashRequestTimeout)
 	defer cancel()
 
-	rows, total, err := s.fetchAndDecodeConnections(ctx, secret)
+	rows, total, err := s.fetchAndDecodeConnections(ctx, addr, secret)
 	if err != nil {
-		// A failure here is nearly always a core that is shutting down between
-		// the IsRunning check and the request. The view polls again in a second;
-		// there is nothing worth reporting to the user.
-		return empty
+		s.logWarn("connections", "Clash API GET /connections failed while core running: %v", err)
+		return ConnectionsPayload{
+			Running:     true,
+			Connections: []connectionRow{},
+			Total:       0,
+			Error:       err.Error(),
+		}
 	}
 
 	return ConnectionsPayload{
@@ -159,8 +161,8 @@ func (s *AppService) GetConnections() ConnectionsPayload {
 }
 
 // fetchAndDecodeConnections streams and decodes live connections from the Clash API.
-func (s *AppService) fetchAndDecodeConnections(ctx context.Context, secret string) ([]connectionRow, int, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+core.ClashAPIAddr+"/connections", nil)
+func (s *AppService) fetchAndDecodeConnections(ctx context.Context, addr, secret string) ([]connectionRow, int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/connections", nil)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -175,39 +177,32 @@ func (s *AppService) fetchAndDecodeConnections(ctx context.Context, secret strin
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		b, _ := io.ReadAll(resp.Body)
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return nil, 0, fmt.Errorf("clash api GET /connections: %s (response: %s)", resp.Status, string(b))
 	}
 
-	return decodeConnectionsReader(resp.Body)
+	return decodeConnectionsReader(io.LimitReader(resp.Body, maxClashResponseBytes))
 }
 
-// CloseConnection asks the core to tear down one live connection. It reports
-// whether the core accepted the request.
-//
-// This pairs with the block action: adding a rule changes nothing for
-// connections that are already open, so a block only feels immediate if the
-// user can also cut what is running.
+// CloseConnection asks the core to tear down one live connection.
 func (s *AppService) CloseConnection(id string) bool {
 	if strings.TrimSpace(id) == "" || !s.coreManager.IsRunning() {
 		return false
 	}
 
-	s.stateMu.Lock()
-	secret := s.clashSecret
-	s.stateMu.Unlock()
+	s.vpn.stateMu.Lock()
+	secret := s.vpn.clashSecret
+	s.vpn.stateMu.Unlock()
+	addr := s.clashAddress()
 
 	ctx, cancel := context.WithTimeout(context.Background(), clashRequestTimeout)
 	defer cancel()
 
-	// The id comes back from a row this same file produced, but it is still
-	// interpolated into a URL path, so anything that could change the path's
-	// shape disqualifies it.
 	if strings.ContainsAny(id, "/?#%") {
 		return false
 	}
 
-	_, err := fetchClash(ctx, http.MethodDelete, core.ClashAPIAddr, "/connections/"+id, secret)
+	_, err := fetchClash(ctx, http.MethodDelete, addr, "/connections/"+id, secret)
 	return err == nil
 }
 
@@ -232,10 +227,10 @@ func fetchClashWithBody(ctx context.Context, method, addr, path, secret string, 
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		b, _ := io.ReadAll(resp.Body)
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return nil, fmt.Errorf("clash api %s %s: %s (response: %s)", method, path, resp.Status, string(b))
 	}
-	return io.ReadAll(resp.Body)
+	return io.ReadAll(io.LimitReader(resp.Body, maxClashResponseBytes))
 }
 
 // fetchClash performs one authenticated request against the core's Clash API

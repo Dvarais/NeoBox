@@ -170,3 +170,17 @@ func TestFetchSubscriptionAllowInsecureHTTP(t *testing.T) {
 	}
 }
 
+func TestSSRFGuardedTransportBlocksPrivateTargets(t *testing.T) {
+	gt := &ssrfGuardedTransport{base: &http.Transport{}}
+	for _, target := range []string{
+		"https://127.0.0.1/sub",
+		"https://169.254.169.254/latest/meta-data/",
+		"https://localhost/sub",
+	} {
+		req, _ := http.NewRequest(http.MethodGet, target, nil)
+		if _, err := gt.RoundTrip(req); err == nil {
+			t.Errorf("ssrfGuardedTransport allowed restricted target %s", target)
+		}
+	}
+}
+

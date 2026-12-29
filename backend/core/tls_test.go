@@ -3,6 +3,7 @@ package core
 import (
 	"crypto/tls"
 	"crypto/x509"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -43,23 +44,19 @@ func TestSecureTLSSessionResumption(t *testing.T) {
 	cfg1.RootCAs = x509.NewCertPool()
 	cfg1.RootCAs.AddCert(ts.Certificate())
 
-	// First dial: full handshake, read HTTP response so post-handshake NewSessionTicket is consumed
+	// First dial: full handshake, drain until EOF so post-handshake NewSessionTicket is ingested
 	conn1, err := tls.Dial("tcp", ts.Listener.Addr().String(), cfg1)
 	if err != nil {
 		t.Fatalf("first dial failed: %v", err)
 	}
 	_, _ = conn1.Write([]byte("GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"))
-	buf := make([]byte, 256)
-	_, _ = conn1.Read(buf)
+	_, _ = io.ReadAll(conn1)
 	state1 := conn1.ConnectionState()
 	conn1.Close()
 
 	if state1.DidResume {
 		t.Errorf("first connection should not be resumed")
 	}
-
-	// Give a tiny moment for ticket ingestion into clientSessionCache
-	time.Sleep(10 * time.Millisecond)
 
 	// Second dial via fresh SecureTLSConfig to the same serverName: must resume!
 	cfg2 := SecureTLSConfig("example.com")

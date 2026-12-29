@@ -3,9 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"net"
-	"os"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -58,29 +56,64 @@ const (
 	watchdogFutileRestarts = 2
 )
 
-// startWatchdog probes the local SOCKS proxy port every 15 s.
-// After 3 consecutive failures it restarts the VPN core — but only once the VPN
-// server is actually reachable again, see the upstream check below.
+var (
+	watchdogInitDelay   = 20 * time.Second
+	watchdogProbeTick   = watchdogProbeInterval
+	watchdogDialTimeout = 3 * time.Second
+	watchdogProxyAddr   = core.ProxyListenAddr
+)
+
+func (s *AppService) clearSessionState() {
+	s.vpn.stateMu.Lock()
+	s.vpn.serverLinkToTag = nil
+	s.vpn.activeServerLink = ""
+	if s.vpn.cancelMonitor != nil {
+		s.vpn.cancelMonitor()
+		s.vpn.cancelMonitor = nil
+	}
+	s.vpn.stateMu.Unlock()
+}
+
+// startWatchdog synchronously registers the watchdog context and done channel,
+// cancelling and waiting for any prior watchdog before spawning runWatchdog.
 func (s *AppService) startWatchdog(link string, useSystemProxy bool) {
+	s.vpn.watchdogMu.Lock()
+	for s.vpn.cancelWatchdog != nil {
+		prevCancel := s.vpn.cancelWatchdog
+		prevDone := s.vpn.watchdogDone
+		s.vpn.cancelWatchdog = nil
+		s.vpn.watchdogDone = nil
+		s.vpn.watchdogMu.Unlock()
+
+		prevCancel()
+		if prevDone != nil {
+			<-prevDone
+		}
+		s.vpn.watchdogMu.Lock()
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	s.vpn.cancelWatchdog = cancel
+	s.vpn.watchdogDone = done
+	s.vpn.watchdogLink = link
+	s.vpn.watchdogProxy = useSystemProxy
+	s.watchdogEpoch++
+	s.vpn.watchdogMu.Unlock()
+
+	go s.runWatchdog(ctx, done, link, useSystemProxy)
+}
+
+func (s *AppService) runWatchdog(ctx context.Context, done chan struct{}, link string, useSystemProxy bool) {
+	defer close(done)
 	// This goroutine drives core restarts, so a panic in it would take the whole
 	// application down (the sing-box core shares this process). Record it rather
 	// than letting the window disappear silently.
 	defer func() {
 		if r := recover(); r != nil {
-			fmt.Fprintf(os.Stderr, "[watchdog] recovered from panic: %v\n%s\n", r, debug.Stack())
+			s.logError("watchdog", "recovered from panic: %v\n%s", r, debug.Stack())
 		}
 	}()
-
-	s.watchdogMu.Lock()
-	// Cancel any previous watchdog before starting a new one
-	if s.cancelWatchdog != nil {
-		s.cancelWatchdog()
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	s.cancelWatchdog = cancel
-	s.watchdogLink = link
-	s.watchdogProxy = useSystemProxy
-	s.watchdogMu.Unlock()
 
 	// Address of the VPN server itself. It is the only meaningful upstream probe
 	// available here: the Kill Switch explicitly allows it, and sing-box keeps it
@@ -91,7 +124,7 @@ func (s *AppService) startWatchdog(link string, useSystemProxy bool) {
 	upstream := upstreamProbeAddr(link)
 
 	// Give the VPN core time to fully initialise before probing
-	initTimer := time.NewTimer(20 * time.Second)
+	initTimer := time.NewTimer(watchdogInitDelay)
 	defer initTimer.Stop()
 	select {
 	case <-initTimer.C:
@@ -109,7 +142,7 @@ func (s *AppService) startWatchdog(link string, useSystemProxy bool) {
 	// по кругу между мёртвыми узлами. Сбрасывается на успешном подключении:
 	// сервер, лежавший час назад, мог подняться.
 	tried := map[string]bool{}
-	ticker := time.NewTicker(watchdogProbeInterval)
+	ticker := time.NewTicker(watchdogProbeTick)
 	defer ticker.Stop()
 
 	for {
@@ -118,8 +151,8 @@ func (s *AppService) startWatchdog(link string, useSystemProxy bool) {
 			return
 		case <-ticker.C:
 			var dialer net.Dialer
-			dialCtx, dialCancel := context.WithTimeout(ctx, 3*time.Second)
-			conn, err := dialer.DialContext(dialCtx, "tcp", core.ProxyListenAddr)
+			dialCtx, dialCancel := context.WithTimeout(ctx, watchdogDialTimeout)
+			conn, err := dialer.DialContext(dialCtx, "tcp", watchdogProxyAddr)
 			dialCancel()
 			if err == nil {
 				_ = conn.Close()
@@ -153,31 +186,24 @@ func (s *AppService) startWatchdog(link string, useSystemProxy bool) {
 				// upstream at all. Recreating sing-box (TUN adapter, interface
 				// monitor, DNS transports) against a dead network cannot succeed,
 				// and repeating it is what turns a brief outage into a crash loop.
-				s.watchdogMu.Lock()
-				currentLink := s.watchdogLink
-				s.watchdogMu.Unlock()
+				s.vpn.watchdogMu.Lock()
+				currentLink := s.vpn.watchdogLink
+				probeEpoch := s.watchdogEpoch
+				s.vpn.watchdogMu.Unlock()
 				upstream = upstreamProbeAddr(currentLink)
 				serverAnswers := upstream == "" || probeUpstream(ctx, currentLink, upstream)
 
 				// Сменили ли мы узел на этом такте. От этого зависит, считается
 				// ли перезапуск ниже началом новой сессии.
+				var switchCandidate string
 				switched := false
 
 				switch {
 				case !serverAnswers:
-					// Сервер молчит. Раньше здесь начиналось ожидание — и на этом
-					// всё заканчивалось: при живой сети и заблокированном сервере
-					// watchdog ждал его вечно, с нарастающей паузой, хотя рядом в
-					// подписке лежали рабочие узлы. До перезапуска дело просто не
-					// доходило, потому что continue уводил обратно в цикл.
-					//
-					// Теперь молчание сервера — повод спросить остальных.
-					if alt := s.switchToLiveServer(ctx, tried); alt != "" {
-						upstream = upstreamProbeAddr(alt)
-						backoff = watchdogInitialBackoff
-						futileRestarts = 0
+					// Сервер молчит. Теперь молчание сервера — повод спросить остальных.
+					if alt := s.findLiveServer(ctx, currentLink, tried); alt != "" {
+						switchCandidate = alt
 						switched = true
-						// Ниже по коду идёт перезапуск — он подхватит новую ссылку.
 					} else {
 						// Не ответил никто: это отсутствие сети, а не смерть
 						// сервера. Переключаться некуда, ждём.
@@ -192,27 +218,65 @@ func (s *AppService) startWatchdog(link string, useSystemProxy bool) {
 					// вернули. Значит проблема не в связи и не в ядре, а в самом
 					// узле — он принимает соединение и ничего через себя не
 					// пропускает. Ещё один перезапуск ничего не изменит.
-					if alt := s.switchToLiveServer(ctx, tried); alt != "" {
-						upstream = upstreamProbeAddr(alt)
-						backoff = watchdogInitialBackoff
-						futileRestarts = 0
+					if alt := s.findLiveServer(ctx, currentLink, tried); alt != "" {
+						switchCandidate = alt
 						switched = true
 					} else {
-						// Запасных нет. Перезапускать этот узел ещё раз незачем:
-						// два предыдущих раза не помогли, третий не поможет тем
-						// более. Ждём — и говорим об этом отдельным событием, а
-						// не общим «нет сети»: сеть-то как раз есть, и человеку
-						// важно знать, что менять надо сервер, а не провайдера.
-						//
-						// Счётчик обнуляется вместе с паузой: после неё попытка
-						// повторяется с чистого листа, потому что за это время
-						// узел мог подняться, а запасные — вернуться в сеть.
 						s.emitSafe("watchdog-server-dead")
 						retryAfter = time.Now().Add(backoff)
 						backoff = nextWatchdogBackoff(backoff)
 						futileRestarts = 0
 						continue
 					}
+				}
+
+				if !s.acquireLifecycleCtx(ctx) {
+					return
+				}
+
+				if ctx.Err() != nil || s.getVPNState() == VPNStateDisconnecting || s.getVPNState() == VPNStateDisconnected {
+					s.releaseLifecycle()
+					return
+				}
+
+				// If SwitchServer or startWatchdog updated the active link while we were
+				// probing, do not overwrite the user's choice or restart the old server.
+				s.vpn.watchdogMu.Lock()
+				epochChanged := s.watchdogEpoch != probeEpoch
+				savedLink := s.vpn.watchdogLink
+				savedProxy := s.vpn.watchdogProxy
+				s.vpn.watchdogMu.Unlock()
+				if epochChanged {
+					failCount = 0
+					futileRestarts = 0
+					backoff = watchdogInitialBackoff
+					retryAfter = time.Time{}
+					tried = map[string]bool{}
+					s.releaseLifecycle()
+					continue
+				}
+
+				// Transition to Reconnecting state; refuse to steal state from another lifecycle op.
+				if !s.casVPNState(VPNStateConnected, VPNStateReconnecting) {
+					state := s.getVPNState()
+					s.releaseLifecycle()
+					if state == VPNStateDisconnecting || state == VPNStateDisconnected {
+						return
+					}
+					continue
+				}
+
+				if switched {
+					s.vpn.watchdogMu.Lock()
+					s.vpn.watchdogLink = switchCandidate
+					s.watchdogEpoch++
+					s.vpn.watchdogMu.Unlock()
+					savedLink = switchCandidate
+					upstream = upstreamProbeAddr(switchCandidate)
+					backoff = watchdogInitialBackoff
+					futileRestarts = 0
+					up, down := s.sessionTraffic()
+					s.emitSafe("watchdog-switched", switchCandidate, map[string]int64{"up": up, "down": down})
 				}
 
 				failCount = 0
@@ -222,71 +286,71 @@ func (s *AppService) startWatchdog(link string, useSystemProxy bool) {
 				// такте. Она же счётчик и обнулит.
 				futileRestarts++
 				s.emitSafe("watchdog-reconnecting")
-				s.watchdogMu.Lock()
-				savedLink := s.watchdogLink
-				savedProxy := s.watchdogProxy
-				s.watchdogMu.Unlock()
-
-				// Transition to Reconnecting state
-				s.casVPNState(VPNStateConnected, VPNStateReconnecting)
 
 				// Restart without touching system proxy backup or kill switch
-				_ = s.coreManager.Stop()
-				s.stateMu.Lock()
-				if s.cancelMonitor != nil {
-					s.cancelMonitor()
-					s.cancelMonitor = nil
+				if c := s.core(); c != nil {
+					if stopErr := c.Stop(); stopErr != nil {
+						s.logWarn("watchdog", "core stop before reconnect failed: %v", stopErr)
+					}
 				}
-				s.stateMu.Unlock()
+				s.clearSessionState()
 
 				// Verify we haven't been cancelled (disconnected by user) while stopping the core
-				select {
-				case <-ctx.Done():
+				if ctx.Err() != nil || s.getVPNState() == VPNStateDisconnecting || s.getVPNState() == VPNStateDisconnected {
+					s.clearWatchdogSelf(done)
 					s.casVPNState(VPNStateReconnecting, VPNStateDisconnected)
-					return
-				default:
-				}
-				if s.GetVPNState() == VPNStateDisconnecting || s.GetVPNState() == VPNStateDisconnected {
+					s.releaseLifecycle()
 					return
 				}
 
 				// Переподключение к тому же серверу сессию не прерывает: «За
 				// сессию» продолжает считать с того же места. А вот переход на
-				// другой узел — прерывает, и обе стороны обязаны считать
-				// одинаково: интерфейс по событию watchdog-switched закрывает
-				// запись в «Истории» и начинает новую, и если бы счётчики Go
-				// при этом продолжали расти, «За сессию» и подсказка в трее
-				// показывали бы новому серверу трафик прошлого.
+				// другой узел — прерывает.
 				res := s.startCore(savedLink, "", savedProxy, switched)
 				if ok, _ := res["success"].(bool); ok {
 					// Ensure we only transition to Connected if disconnect was not triggered concurrently
-					if s.casVPNState(VPNStateReconnecting, VPNStateConnected) || s.casVPNState(VPNStateConnecting, VPNStateConnected) || s.casVPNState(VPNStateConnected, VPNStateConnected) {
+					if s.casVPNState(VPNStateReconnecting, VPNStateConnected) {
 						s.emitSafe("watchdog-reconnected")
 						backoff = watchdogInitialBackoff
 						retryAfter = time.Time{}
+						s.releaseLifecycle()
 					} else {
 						// Disconnect was requested while startCore was running: clean up immediately
-						s.stopWatchdog()
-						s.SetSystemProxy(false)
+						s.clearWatchdogSelf(done)
+						s.clearSessionState()
+						s.setSystemProxy(false)
 						s.disableKillSwitch()
-						_ = s.coreManager.Stop()
+						if c := s.core(); c != nil {
+							if stopErr := c.Stop(); stopErr != nil {
+								s.logWarn("watchdog", "core stop after aborted reconnect failed: %v", stopErr)
+							}
+						}
 						s.stopLogStream()
+						s.setTrayConnected(false, "")
+						s.releaseLifecycle()
 						return
 					}
 				} else {
 					errMsg, _ := res["error"].(string)
 					s.emitSafe("watchdog-failed", errMsg)
-					s.stopWatchdog()
-					s.SetSystemProxy(false)
+					s.clearWatchdogSelf(done)
+					s.clearSessionState()
+					s.setSystemProxy(false)
 					s.disableKillSwitch()
 					s.setTrayConnected(false, "")
 					s.stopLogStream()
 					s.casVPNState(VPNStateReconnecting, VPNStateDisconnected)
+					s.releaseLifecycle()
 					return
 				}
 			}
 		}
 	}
+}
+
+func (s *AppService) findLiveServer(ctx context.Context, currentLink string, exclude map[string]bool) string {
+	exclude[currentLink] = true
+	return pickLiveServer(ctx, s.watchdogCandidates(exclude))
 }
 
 // switchToLiveServer подбирает работающий сервер взамен текущего и делает его
@@ -298,18 +362,24 @@ func (s *AppService) startWatchdog(link string, useSystemProxy bool) {
 // трафик, — одинаково означают «на этот возвращаться незачем», и забыть об
 // этом в одной из двух веток было бы слишком легко.
 func (s *AppService) switchToLiveServer(ctx context.Context, exclude map[string]bool) string {
-	s.watchdogMu.Lock()
-	exclude[s.watchdogLink] = true
-	s.watchdogMu.Unlock()
+	s.vpn.watchdogMu.Lock()
+	current := s.vpn.watchdogLink
+	epoch := s.watchdogEpoch
+	s.vpn.watchdogMu.Unlock()
 
-	alt := pickLiveServer(ctx, s.watchdogCandidates(exclude))
+	alt := s.findLiveServer(ctx, current, exclude)
 	if alt == "" {
 		return ""
 	}
 
-	s.watchdogMu.Lock()
-	s.watchdogLink = alt
-	s.watchdogMu.Unlock()
+	s.vpn.watchdogMu.Lock()
+	if s.watchdogEpoch != epoch {
+		s.vpn.watchdogMu.Unlock()
+		return ""
+	}
+	s.vpn.watchdogLink = alt
+	s.watchdogEpoch++
+	s.vpn.watchdogMu.Unlock()
 
 	// Фронтенд закрывает прежнюю сессию в истории, открывает новую и показывает
 	// уведомление: подмена сервера обязана быть событием, а не тихой заменой
@@ -394,7 +464,7 @@ func pickLiveServer(ctx context.Context, candidates []string) string {
 				if host == "" {
 					host = addr
 				}
-				if icmpEchoLatency(host, watchdogCandidateTimeout) >= 0 {
+				if icmpEchoLatency(probeCtx, host, watchdogCandidateTimeout) >= 0 {
 					select {
 					case found <- link:
 					default:
@@ -458,7 +528,7 @@ func probeUpstream(ctx context.Context, link, addr string) bool {
 		if host == "" {
 			host = addr
 		}
-		return icmpEchoLatency(host, watchdogUpstreamTimeout) >= 0
+		return icmpEchoLatency(ctx, host, watchdogUpstreamTimeout) >= 0
 	}
 
 	dialCtx, cancel := context.WithTimeout(ctx, watchdogUpstreamTimeout)
@@ -482,12 +552,35 @@ func nextWatchdogBackoff(current time.Duration) time.Duration {
 	return next
 }
 
-// stopWatchdog cancels the running watchdog goroutine if any.
+// clearWatchdogSelf clears watchdog tracking when runWatchdog exits on its own
+// failure path, avoiding a self-wait on its own done channel.
+func (s *AppService) clearWatchdogSelf(selfDone chan struct{}) {
+	s.vpn.watchdogMu.Lock()
+	var cancel context.CancelFunc
+	if s.vpn.watchdogDone == selfDone {
+		cancel = s.vpn.cancelWatchdog
+		s.vpn.cancelWatchdog = nil
+		s.vpn.watchdogDone = nil
+	}
+	s.vpn.watchdogMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// stopWatchdog cancels the running watchdog goroutine and waits for it to exit.
 func (s *AppService) stopWatchdog() {
-	s.watchdogMu.Lock()
-	defer s.watchdogMu.Unlock()
-	if s.cancelWatchdog != nil {
-		s.cancelWatchdog()
-		s.cancelWatchdog = nil
+	s.vpn.watchdogMu.Lock()
+	cancel := s.vpn.cancelWatchdog
+	done := s.vpn.watchdogDone
+	s.vpn.cancelWatchdog = nil
+	s.vpn.watchdogDone = nil
+	s.vpn.watchdogMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		<-done
 	}
 }

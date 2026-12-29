@@ -9,236 +9,197 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"NeoBox/backend/core"
 	"NeoBox/backend/i18n"
 
 	"fyne.io/systray"
+	sclog "github.com/sagernet/sing-box/log"
 	wailsruntime "github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
-// AppService is the Wails binding surface: every exported method on it is
-// callable from the frontend. The implementation is split across the sibling
-// files in this package (vpn.go, tray.go, proxy.go, updates.go, …).
-//
-// # Locking
-//
-// State is grouped under four locks, each covering one concern, rather than one
-// mutex covering all of them. Any given call path takes at most one of these at
-// a time — they are never nested — which is what keeps a lock ordering between
-// them from existing at all. The one place that used to nest them (rebuilding
-// the tray while holding the storage lock) reads its data first and applies it
-// second; see RebuildTrayServers.
+type coreController interface {
+	Start(configJSON string, logWriter sclog.PlatformWriter) error
+	Stop() error
+	IsRunning() bool
+}
+
+// AppService is the thin Wails binding facade: every exported method on it is
+// callable from the frontend. Domain state is partitioned into focused
+// sub-services (vpn, tray, settings, subs, updates, conns, logger).
 type AppService struct {
 	coreManager *core.CoreManager
 	userDataDir string
 
-	// wailsCtxMu guards wailsCtx. sing-box writes log lines from its own
-	// goroutines while Wails sets the context from the main one.
 	wailsCtx   context.Context
 	wailsCtxMu sync.RWMutex
 
-	// fileMu serialises access to settings.json, state.json and
-	// subscriptions.json.
-	fileMu sync.Mutex
+	stateMu     sync.Mutex
+	quitting    bool
+	mutexHandle uintptr
+	quitOnce    sync.Once
 
-	// trayMu guards the tray menu items and the window visibility they display.
-	trayMu          sync.Mutex
-	windowVisible   bool
-	mainHWND        uintptr // main window handle, looked up once and cached
-	mStatusItem     *systray.MenuItem
-	mToggleItem     *systray.MenuItem
-	mServersItem    *systray.MenuItem
-	mProfilesItem   *systray.MenuItem
-	mKillSwitchItem *systray.MenuItem
-	mTunItem        *systray.MenuItem
-	mSysProxyItem   *systray.MenuItem
-	mRestartItem    *systray.MenuItem
-	mDisconnectItem *systray.MenuItem
-	mQuitItem       *systray.MenuItem
-	// Пункты обоих динамических подменю — только те, что висят прямо под своим
-	// заголовком. Remove() уносит детей за собой, и хранить их отдельно значило
-	// бы закрыть один и тот же канал дважды.
-	trayServerItems  []*systray.MenuItem
-	trayProfileItems []*systray.MenuItem
-	trayStarted      bool // true once systray.Run has been entered; guards systray.Quit()
-	// Иконка и подсказка — единственное, что видно, пока меню не открыли.
-	trayIconOn     []byte
-	trayIconOff    []byte
-	trayConnected  bool
-	trayServerName string
-	// The status line is dynamic, so its message id and arguments are kept in
-	// order to re-render it in the new language when the user switches.
-	trayStatusID   string
-	trayStatusArgs []interface{}
+	logger   AppLogger
+	vpn      VPNController
+	tray     TrayController
+	settings SettingsStore
+	subs     SubscriptionManager
+	updates  UpdateManager
+	conns    ConnectionMonitor
 
-	// stateMu guards process-wide session state: what is running, what must be
-	// cancelled on shutdown, and what has to be restored afterwards.
-	stateMu           sync.Mutex
-	cancelMonitor     context.CancelFunc
-	cancelAutoUpdate  context.CancelFunc
-	clashSecret       string // per-session random secret for Clash API auth
-	clashAddr         string // override address for tests; empty defaults to core.ClashAPIAddr
-	backupProxyServer string
-	backupProxyEnable uint32
-	hasProxyBackup    bool
-	quitting          bool
-	// killSwitchStuck: правила брандмауэра остались от прошлого запуска и снять
-	// их не удалось. Машина при этом без сети, а причина не видна нигде, кроме
-	// crash-лога — поэтому состояние доезжает до интерфейса.
-	killSwitchStuck bool
-	mutexHandle     uintptr
-	// logStream batches sing-box log lines on their way to the frontend; nil
-	// while no core session is running. See logstream.go.
-	logStream *logStreamer
+	testCore      coreController
+	watchdogEpoch uint64
+}
 
-	// serverLinkToTag maps proxy link URLs to their unique outbound tags in the sing-box selector.
-	serverLinkToTag map[string]string
-	// activeServerLink stores the currently active server URL for zero-downtime hot-switching.
-	activeServerLink string
+func (s *AppService) initLifecycle() {
+	s.vpn.lifecycleOnce.Do(func() {
+		s.vpn.lifecycleCh = make(chan struct{}, 1)
+	})
+}
 
-	// sessionUp and sessionDown atomically track running session traffic totals in Go
-	// so onWindowRestored has the totals ready even if events were skipped while hidden.
-	sessionUp   atomic.Int64
-	sessionDown atomic.Int64
-	// trafficStreamOpened atomically tracks if the /traffic stream has been open at
-	// least once this session, separating "first connect" from "recovery".
-	trafficStreamOpened atomic.Bool
+func (s *AppService) acquireLifecycle() {
+	s.initLifecycle()
+	s.vpn.lifecycleCh <- struct{}{}
+}
 
-	// watchdogMu guards the auto-reconnect watchdog.
-	watchdogMu     sync.Mutex
-	cancelWatchdog context.CancelFunc
-	watchdogLink   string
-	watchdogProxy  bool
+func (s *AppService) acquireLifecycleCtx(ctx context.Context) bool {
+	s.initLifecycle()
+	select {
+	case s.vpn.lifecycleCh <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
 
-	// vpnState atomically tracks the lifecycle phase of the VPN connection
-	// (Disconnected, Connecting, Connected, Disconnecting) to prevent re-entrancy and race conditions.
-	vpnState atomic.Int32
-
-	quitOnce sync.Once
+func (s *AppService) releaseLifecycle() {
+	<-s.vpn.lifecycleCh
 }
 
 // NewAppService creates a new AppService instance.
 func NewAppService(cm *core.CoreManager, userDataDir string) *AppService {
-	// Create user data directory if it doesn't exist
+	svc := &AppService{}
+	svc.init(cm, userDataDir)
+	return svc
+}
+
+var (
+	defaultLoggerMu sync.RWMutex
+	defaultLogger   *AppLogger
+)
+
+func setDefaultLogger(l *AppLogger) {
+	defaultLoggerMu.Lock()
+	defaultLogger = l
+	defaultLoggerMu.Unlock()
+}
+
+func logPackage(userDataDir, level, component, format string, args ...interface{}) {
+	defaultLoggerMu.RLock()
+	l := defaultLogger
+	defaultLoggerMu.RUnlock()
+	if l != nil {
+		l.logf(level, component, format, args...)
+		return
+	}
+	if userDataDir != "" {
+		var tmp AppLogger
+		tmp.configure(userDataDir, false)
+		tmp.logf(level, component, format, args...)
+	}
+}
+
+func (svc *AppService) init(cm *core.CoreManager, userDataDir string) {
+	svc.coreManager = cm
+	svc.userDataDir = userDataDir
+	svc.logger.configure(userDataDir, false)
+	setDefaultLogger(&svc.logger)
+	if cm != nil {
+		cm.SetWarnLogger(func(format string, args ...interface{}) {
+			svc.logWarn("core", format, args...)
+		})
+	}
+
 	if err := os.MkdirAll(userDataDir, 0755); err != nil {
-		fmt.Printf("Error creating user data dir: %v\n", err)
+		svc.logError("init", "Error creating user data dir: %v", err)
 	}
-	svc := &AppService{
-		coreManager: cm,
-		userDataDir: userDataDir,
-	}
-	// Move any proxy credentials an older build left sitting in plaintext in
-	// settings.json into the encrypted store. This runs before the first read
-	// below so nothing observes the half-migrated state.
+
 	svc.migrateSecretSettings()
 	svc.migrateCustomDirect()
 
-	// Adopt the language the user last chose, so the tray, toasts and diagnostics
-	// come up translated rather than in the default language.
 	var settings map[string]interface{}
 	if err := json.Unmarshal([]byte(svc.GetSettings()), &settings); err == nil {
 		if lang, ok := settings["language"].(string); ok {
 			i18n.SetLanguage(lang)
 		}
-		// И привести реестр в соответствие с галкой автозапуска: между двумя
-		// запусками значение могло исчезнуть или устареть. См. applyAutostart.
 		openAtLogin, _ := settings["openAtLogin"].(bool)
-		applyAutostart(openAtLogin)
+		svc.applyAutostart(openAtLogin)
 	}
 
-	// Pick up a system proxy backup left behind by a run that did not shut down
-	// cleanly, so the following SetSystemProxy(false) can actually restore it.
 	svc.loadProxyBackup()
-	// Firewall rules outlive the process, so a crashed session can leave the
-	// machine with no internet at all. Clear that before doing anything else.
 	svc.recoverKillSwitch()
-	return svc
 }
 
-// SetContext sets the Wails application context, guarded by wailsCtxMu so the
-// concurrent reads in wailsLogWriter.WriteMessage stay safe. It also registers
-// the NeoBox AppID used to attribute Windows toast notifications.
-func (s *AppService) SetContext(ctx context.Context) {
+func (s *AppService) clashAddress() string {
+	s.vpn.stateMu.Lock()
+	addr := s.vpn.clashAddr
+	s.vpn.stateMu.Unlock()
+	if addr != "" {
+		return addr
+	}
+	return core.ClashAPIAddr
+}
+
+func (s *AppService) setContext(ctx context.Context) {
 	s.wailsCtxMu.Lock()
 	s.wailsCtx = ctx
 	s.wailsCtxMu.Unlock()
-	// Register toast AppID once after the app context is available.
 	InitNotifications(s.userDataDir)
 }
 
-// context returns the Wails context, or nil before Wails has started.
-//
-// Every reader goes through here. The field is written from the main thread
-// while sing-box's own goroutines read it, and two paths in transfer.go read it
-// bare — a data race that a convention spread over a dozen copies of the same
-// four lines was never going to prevent.
 func (s *AppService) context() context.Context {
 	s.wailsCtxMu.RLock()
 	defer s.wailsCtxMu.RUnlock()
 	return s.wailsCtx
 }
 
-// emitSafe emits a Wails event thread-safely (wailsCtx may be nil during startup).
 func (s *AppService) emitSafe(event string, data ...interface{}) {
 	if ctx := s.context(); ctx != nil {
 		wailsruntime.EventsEmit(ctx, event, data...)
 	}
 }
 
-// releaseIdleMemory hands pages the Go heap no longer needs back to the OS.
-//
-// The runtime's scavenger does this on its own, but lazily and over minutes, so
-// after a burst of work the process keeps holding the peak long after it stopped
-// needing it -- which is precisely the number a user sees in Task Manager and
-// reads as the application's appetite.
-//
-// Call it only on transitions where the burst is genuinely over and a pause
-// costs nothing: the window going to the tray, a session ending. It forces a
-// full collection, so it has no business anywhere near a hot path.
 func releaseIdleMemory() {
 	debug.FreeOSMemory()
 }
 
-// stopLogStream ends the current session's log batching after a final flush, so
-// the tail of the output still reaches the UI. No-op when nothing is running.
 func (s *AppService) stopLogStream() {
-	s.stateMu.Lock()
-	ls := s.logStream
-	s.logStream = nil
-	s.stateMu.Unlock()
+	s.vpn.stateMu.Lock()
+	ls := s.vpn.logStream
+	s.vpn.logStream = nil
+	s.vpn.stateMu.Unlock()
 	if ls != nil {
 		ls.stopStreaming()
 	}
 }
 
-// flushLogStream pushes whatever has accumulated while the window was hidden.
 func (s *AppService) flushLogStream() {
-	s.stateMu.Lock()
-	ls := s.logStream
-	s.stateMu.Unlock()
+	s.vpn.stateMu.Lock()
+	ls := s.vpn.logStream
+	s.vpn.stateMu.Unlock()
 	if ls != nil {
 		ls.flush()
 	}
 }
 
-// logNotice puts a line NeoBox wrote itself into the same stream as sing-box's
-// own output, in the shape the log view already parses ("LEVEL [component]
-// message"; see the dropped-lines notice in logstream.go).
-//
-// fmt.Printf would not do here. A windowsgui build has no console attached, so
-// everything printed there goes nowhere — fine for the post-mortem diagnostics
-// the rest of this package uses it for, useless for something the user is
-// meant to act on. Silently dropped when no session is running: there is no
-// stream to write into, and the events these report only happen inside one.
 func (s *AppService) logNotice(level, format string, args ...interface{}) {
-	s.stateMu.Lock()
-	ls := s.logStream
-	s.stateMu.Unlock()
+	s.vpn.stateMu.Lock()
+	ls := s.vpn.logStream
+	s.vpn.stateMu.Unlock()
 	if ls == nil {
 		return
 	}
@@ -253,35 +214,23 @@ type TrafficStatsPayload struct {
 	TotalDown int64 `json:"totalDown"`
 }
 
-// resetSessionTraffic zeroes the counters at the start of a core session.
 func (s *AppService) resetSessionTraffic() {
-	s.sessionUp.Store(0)
-	s.sessionDown.Store(0)
+	s.vpn.sessionUp.Store(0)
+	s.vpn.sessionDown.Store(0)
 }
 
-// addSessionTraffic folds one sample of the Clash traffic stream into the
-// session totals and returns the running totals.
 func (s *AppService) addSessionTraffic(up, down int64) (totalUp, totalDown int64) {
-	return s.sessionUp.Add(up), s.sessionDown.Add(down)
+	return s.vpn.sessionUp.Add(up), s.vpn.sessionDown.Add(down)
 }
 
 // SessionTraffic reports the running session totals, in bytes, to the frontend.
-//
-// Запись в «Историю» составляет интерфейс, а трафик считает Go, и до этого
-// метода интерфейс брал итоги из счётчиков на window, которые заполняет
-// обработчик события traffic-stats. События же не приходят, пока окно в трее
-// (см. vpn.go: emit пропускается при скрытом окне), — а отключаются в этом
-// приложении чаще всего именно из трея, и в историю уезжало последнее, что
-// успели увидеть до сворачивания. Спрашивать итог в момент записи — способ не
-// зависеть от того, смотрел ли кто-нибудь на спидометр.
 func (s *AppService) SessionTraffic() map[string]int64 {
 	up, down := s.sessionTraffic()
 	return map[string]int64{"up": up, "down": down}
 }
 
-// sessionTraffic reads the running totals.
 func (s *AppService) sessionTraffic() (totalUp, totalDown int64) {
-	return s.sessionUp.Load(), s.sessionDown.Load()
+	return s.vpn.sessionUp.Load(), s.vpn.sessionDown.Load()
 }
 
 // SaveLogsSanitized writes the log text with sensitive IP and credential masks (NBX-192-SEC).
@@ -295,36 +244,47 @@ func (s *AppService) SanitizeLogText(raw string) string {
 }
 
 // SaveLogs writes the provided log text to a timestamped file in the logs directory.
-// Returns the absolute path of the saved file, or empty string on error.
 func (s *AppService) SaveLogs(content string) string {
 	logsDir := filepath.Join(s.userDataDir, "logs")
 	if err := os.MkdirAll(logsDir, 0755); err != nil {
+		s.logWarn("logs", "failed to create logs directory: %v", err)
 		return ""
 	}
 	fileName := time.Now().Format("2006-01-02_15-04-05") + ".log"
 	filePath := filepath.Join(logsDir, fileName)
-	if err := os.WriteFile(filePath, []byte(content), 0644); err != nil {
+	if err := os.WriteFile(filePath, []byte(content), 0600); err != nil {
+		s.logWarn("logs", "failed to write log file %s: %v", filePath, err)
 		return ""
 	}
 	return filePath
 }
 
-// OpenLogsFolder opens the logs directory in Windows Explorer.
-func (s *AppService) OpenLogsFolder() {
+// OpenLogsFolder opens the logs directory using the OS file manager.
+func (s *AppService) OpenLogsFolder() error {
 	logsDir := filepath.Join(s.userDataDir, "logs")
-	_ = os.MkdirAll(logsDir, 0755)
-	exec.Command("explorer", logsDir).Start()
+	if err := os.MkdirAll(logsDir, 0755); err != nil {
+		s.logWarn("logs", "failed to create logs directory: %v", err)
+		return err
+	}
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "windows":
+		cmd = exec.Command("explorer", logsDir)
+	case "darwin":
+		cmd = exec.Command("open", logsDir)
+	default:
+		cmd = exec.Command("xdg-open", logsDir)
+	}
+	if err := cmd.Start(); err != nil {
+		s.logWarn("logs", "failed to open logs folder: %v", err)
+		return err
+	}
+	go func() {
+		_ = cmd.Wait()
+	}()
+	return nil
 }
 
-// generateClashSecret returns a cryptographically secure 32-character hex secret
-// guarding the Clash API, which would otherwise let any local process drive the
-// VPN core.
-//
-// There is deliberately no fallback value. An earlier version fell back to a
-// hardcoded string, which was compiled into the binary and trivially recovered
-// from it — a predictable secret is the same as no secret at all. So a failure
-// here is reported to the caller, which abandons the connection: refusing to
-// connect is the only outcome that does not leave the API unguarded.
 func generateClashSecret() (string, error) {
 	bytes := make([]byte, 16)
 	if _, err := rand.Read(bytes); err != nil {
@@ -333,59 +293,43 @@ func generateClashSecret() (string, error) {
 	return hex.EncodeToString(bytes), nil
 }
 
-// SetQuitting sets the quitting flag.
-func (s *AppService) SetQuitting(quitting bool) {
+func (s *AppService) setQuitting(quitting bool) {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
 	s.quitting = quitting
 }
 
-// IsQuitting returns whether the application is shutting down.
-func (s *AppService) IsQuitting() bool {
+func (s *AppService) isQuitting() bool {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
 	return s.quitting
 }
 
-// Quit performs clean and safe application shutdown.
-// It is guaranteed to run only once using sync.Once.
-func (s *AppService) Quit() {
+func (s *AppService) quit() {
 	s.quitOnce.Do(func() {
-		s.SetQuitting(true)
+		s.setQuitting(true)
 		s.setVPNState(VPNStateDisconnecting)
 		defer s.setVPNState(VPNStateDisconnected)
-		// Stop the watchdog first
 		s.stopWatchdog()
-		// Cancel background traffic monitor and log streamer
-		s.stateMu.Lock()
-		if s.cancelMonitor != nil {
-			s.cancelMonitor()
-			s.cancelMonitor = nil
+		s.vpn.stateMu.Lock()
+		if s.vpn.cancelMonitor != nil {
+			s.vpn.cancelMonitor()
+			s.vpn.cancelMonitor = nil
 		}
-		s.stateMu.Unlock()
+		s.vpn.stateMu.Unlock()
 		s.stopLogStream()
-		// Stop global hotkey message loop
-		s.StopGlobalHotkeys()
-		// Stop the auto-update scheduler
-		s.StopAutoUpdateScheduler()
-		// Safe shutdown of VPN processes
-		if s.coreManager != nil {
-			_ = s.coreManager.Stop()
+		s.stopGlobalHotkeys()
+		s.stopAutoUpdateScheduler()
+		if c := s.core(); c != nil {
+			if err := c.Stop(); err != nil {
+				s.logWarn("service", "core stop on quit failed: %v", err)
+			}
 		}
-		// Clean up system proxy settings
-		s.SetSystemProxy(false)
-		// Disable the firewall Kill Switch — otherwise the block-all rules would
-		// remain in Windows Firewall and the user would lose ALL internet access
-		// after quitting the app (rules persist across app restarts/reboots).
-		// If removal fails the marker stays on disk and the next start retries.
+		s.setSystemProxy(false)
 		s.disableKillSwitch()
-		// Quit the system tray message loop and remove the tray icon.
-		// Only call systray.Quit() if systray.Run() was actually entered — calling
-		// it before Run() starts (e.g. when wails.Run failed during early startup
-		// before the tray goroutine ran) can panic or hang inside the systray lib.
-		s.trayMu.Lock()
-		started := s.trayStarted
-		s.trayMu.Unlock()
+		s.tray.mu.Lock()
+		started := s.tray.trayStarted
+		s.tray.mu.Unlock()
 		if started {
 			systray.Quit()
 		}

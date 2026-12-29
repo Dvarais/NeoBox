@@ -3,18 +3,17 @@
 package security
 
 import (
-	"crypto/rand"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"golang.org/x/sys/unix"
 )
 
 // getMachineSecret gathers unique host and user credentials on Linux/POSIX:
-// /etc/machine-id, /var/lib/dbus/machine-id, UID, home directory, and hostname.
-func getMachineSecret() string {
+// /etc/machine-id, /var/lib/dbus/machine-id, UID, home directory, and persisted
+// per-user vault entropy.
+func getMachineSecret() (string, error) {
 	var parts []string
 
 	// 1. System machine ID (systemd / D-Bus)
@@ -40,38 +39,44 @@ func getMachineSecret() string {
 
 	// 3. User identification (UID + Home directory)
 	parts = append(parts, fmt.Sprintf("uid:%d", os.Getuid()))
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
+	home, _ := os.UserHomeDir()
+	if home != "" {
 		parts = append(parts, home)
-		// 4. Per-user private entropy salt with strict 0600 permissions,
-		// preventing other local users from reconstructing the secret.
-		saltDir := filepath.Join(home, ".config", "neobox")
-		saltPath := filepath.Join(saltDir, ".vault_entropy")
-		if salt, err := os.ReadFile(saltPath); err == nil && len(salt) >= 16 {
-			parts = append(parts, string(salt))
-		} else {
-			_ = os.MkdirAll(saltDir, 0700)
-			rnd := make([]byte, 32)
-			if _, err := rand.Read(rnd); err == nil {
-				_ = os.WriteFile(saltPath, rnd, 0600)
-				parts = append(parts, string(rnd))
-			}
+	}
+
+	// 4. Per-user private entropy salt with strict 0600 permissions,
+	// respecting dataDir and XDG_CONFIG_HOME.
+	saltDir := resolveVaultSaltDir(getVaultDataDir(), os.Getenv("XDG_CONFIG_HOME"), home)
+	if saltDir != "" {
+		salt, err := loadOrCreateVaultEntropy(saltDir)
+		if err != nil {
+			return "", err
 		}
+		parts = append(parts, string(salt))
 	}
 
 	// Domain separation constant
 	parts = append(parts, "NeoBox-Linux-Credential-Storage-v1")
 
-	return strings.Join(parts, "::")
+	return strings.Join(parts, "::"), nil
 }
 
 // dpapiProtect encrypts data on Linux/POSIX using host/user-bound AES-256-GCM.
 func dpapiProtect(data []byte) ([]byte, error) {
-	return machineProtectWithSecret(data, getMachineSecret())
+	secret, err := getMachineSecret()
+	if err != nil {
+		return nil, err
+	}
+	return machineProtectWithSecret(data, secret)
 }
 
 // dpapiUnprotect decrypts data on Linux/POSIX using host/user-bound AES-256-GCM.
 func dpapiUnprotect(data []byte) ([]byte, error) {
-	return machineUnprotectWithSecret(data, getMachineSecret())
+	secret, err := getMachineSecret()
+	if err != nil {
+		return nil, err
+	}
+	return machineUnprotectWithSecret(data, secret)
 }
 
 // LockMemory pins data in RAM using mlock(2) to prevent swapping to disk on POSIX.
@@ -79,7 +84,9 @@ func LockMemory(data []byte) error {
 	if len(data) == 0 {
 		return nil
 	}
-	_ = unix.Mlock(data)
+	if err := unix.Mlock(data); err != nil {
+		return fmt.Errorf("mlock failed: %w", err)
+	}
 	return nil
 }
 
@@ -88,6 +95,8 @@ func UnlockMemory(data []byte) error {
 	if len(data) == 0 {
 		return nil
 	}
-	_ = unix.Munlock(data)
+	if err := unix.Munlock(data); err != nil {
+		return fmt.Errorf("munlock failed: %w", err)
+	}
 	return nil
 }

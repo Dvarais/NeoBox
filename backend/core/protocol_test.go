@@ -188,3 +188,84 @@ func TestProtocolOfCoversParsedSchemes(t *testing.T) {
 		}
 	}
 }
+
+func TestWGSchemeParity(t *testing.T) {
+	link := "wg://qK%2FLp8Nz1a%2BbQfR3sVxYu0wE5tGhJkLmNoPqRsTuVw%3D@" +
+		"engage.cloudflareclient.com:2408" +
+		"?address=172.16.0.2&publickey=bmVvYm94LXRlc3QtcGVlci1wdWJsaWMta2V5LWFiY2Q%3D#WARP-WG"
+
+	if got := ProtocolOf(link); got != "wireguard" {
+		t.Fatalf("ProtocolOf(%q) = %q, want %q", link, got, "wireguard")
+	}
+	if !IsProxyLink(link) {
+		t.Fatalf("IsProxyLink(%q) = false, want true", link)
+	}
+	outbound, err := ParseProxyLink(link)
+	if err != nil {
+		t.Fatalf("ParseProxyLink(%q) failed: %v", link, err)
+	}
+	if outbound["type"] != "wireguard" {
+		t.Errorf("outbound[type] = %v, want wireguard", outbound["type"])
+	}
+	if outbound["tag"] != "WARP-WG" {
+		t.Errorf("outbound[tag] = %v, want WARP-WG", outbound["tag"])
+	}
+	host, port := ServerEndpoint(outbound)
+	if host != "engage.cloudflareclient.com" || port != 2408 {
+		t.Errorf("ServerEndpoint = (%q, %d), want (engage.cloudflareclient.com, 2408)", host, port)
+	}
+}
+
+func TestParseProxyLink_PreservesPercentInTag(t *testing.T) {
+	cases := []struct {
+		link    string
+		wantTag string
+	}{
+		{"vless://uuid@example.com:443#100%", "100%"},
+		{"vless://uuid@example.com:443#US%20100%%20Fast", "US%20100%%20Fast"},
+		{"vless://uuid@example.com:443?type=grpc&serviceName=100%#ok", "ok"},
+	}
+	for _, tc := range cases {
+		out, err := ParseProxyLink(tc.link)
+		if err != nil {
+			t.Fatalf("ParseProxyLink(%q) failed: %v", tc.link, err)
+		}
+		if got, _ := out["tag"].(string); got != tc.wantTag {
+			t.Errorf("ParseProxyLink(%q) tag = %q, want %q", tc.link, got, tc.wantTag)
+		}
+	}
+	// gRPC serviceName containing literal '%' must not be wiped to "".
+	out, err := ParseProxyLink("vless://uuid@example.com:443?type=grpc&serviceName=svc%25100%25#grpc")
+	if err != nil {
+		t.Fatalf("ParseProxyLink grpc failed: %v", err)
+	}
+	tr, _ := out["transport"].(map[string]interface{})
+	if svc, _ := tr["service_name"].(string); svc != "svc%100%" {
+		t.Errorf("grpc service_name = %q, want %q", svc, "svc%100%")
+	}
+}
+
+func TestParseProxyLink_RejectsMissingHostAndCredentials(t *testing.T) {
+	invalidLinks := []string{
+		// Missing host
+		"vmess://eyJhZGQiOiIiLCJwb3J0Ijo0NDMsImlkIjoidXVpZCJ9",
+		"ss://YWVzLTI1Ni1nY206cGFzcw==@:8388",
+		"hysteria://:443?auth=x",
+		"anytls://pw@:443",
+		"socks://:1080",
+		"socks5://user:pw@:1080",
+		"http://:8080",
+		// Missing vmess uuid
+		"vmess://eyJhZGQiOiJleGFtcGxlLmNvbSIsInBvcnQiOjQ0MywiaWQiOiIifQ==",
+		// Missing ss method/password
+		"ss://example.com:8388",
+		"ss://YWVzLTI1Ni1nY20=@example.com:8388",
+		"ss://Om15cGFzcw==@example.com:8388",
+		"ss://YWVzLTI1Ni1nY206@example.com:8388",
+	}
+	for _, link := range invalidLinks {
+		if out, err := ParseProxyLink(link); err == nil {
+			t.Errorf("expected error for invalid link %q, got %+v", link, out)
+		}
+	}
+}

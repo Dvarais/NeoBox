@@ -1,6 +1,13 @@
 package service
 
-import "testing"
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
 
 func TestValidateUpdateURL(t *testing.T) {
 	tests := []struct {
@@ -136,8 +143,48 @@ func TestAppVersionAndCodename(t *testing.T) {
 	if got := s.GetAppVersion(); got != "1.9.5" {
 		t.Errorf("GetAppVersion() = %q, want %q", got, "1.9.5")
 	}
-	if got := s.GetAppCodename(); got != "NBX-195-GUARD" {
-		t.Errorf("GetAppCodename() = %q, want %q", got, "NBX-195-GUARD")
+	if got := s.getAppCodename(); got != "NBX-195-GUARD" {
+		t.Errorf("getAppCodename() = %q, want %q", got, "NBX-195-GUARD")
+	}
+}
+
+func TestCheckUpdates_ReturnsExplicitErrorOnFailure(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	origURL := updateCheckURL
+	origClient := updateHTTPClient
+	updateCheckURL = srv.URL
+	updateHTTPClient = func(timeout time.Duration, checkRedirect func(*http.Request, []*http.Request) error) *http.Client {
+		return &http.Client{Timeout: timeout, CheckRedirect: checkRedirect}
+	}
+	t.Cleanup(func() {
+		updateCheckURL = origURL
+		updateHTTPClient = origClient
+	})
+
+	s := &AppService{}
+	res := s.CheckUpdates()
+	if res["available"] != false {
+		t.Fatalf("expected available=false on HTTP 503, got %v", res["available"])
+	}
+	errMsg, _ := res["error"].(string)
+	if !strings.Contains(errMsg, "503") {
+		t.Fatalf("expected explicit error containing 503, got %q", errMsg)
+	}
+}
+
+func TestDownloadAndInstallUpdate_RejectsConcurrentCalls(t *testing.T) {
+	s := &AppService{}
+	s.setContext(context.Background())
+	s.updates.updating.Store(true)
+
+	validSig := strings.Repeat("ab", 64)
+	err := s.DownloadAndInstallUpdate("https://github.com/Dvarais/NeoBox/releases/download/v1.9.6/NeoBox_Setup.exe", validSig)
+	if err == nil || !strings.Contains(err.Error(), "already in progress") {
+		t.Fatalf("expected 'already in progress' error when updating flag is set, got %v", err)
 	}
 }
 

@@ -3,6 +3,7 @@ package linux
 import (
 	"NeoBox/backend/core"
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -10,6 +11,12 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+)
+
+var (
+	lookFirewallPath     = exec.LookPath
+	execFirewallCmd      = runFirewallCmd
+	execFirewallCmdInput = runFirewallCmdInput
 )
 
 type FirewallManager struct {
@@ -24,23 +31,39 @@ func (f *FirewallManager) markerPath(userDataDir string) string {
 	return filepath.Join(userDataDir, "killswitch.active")
 }
 
-// ParseServerIPs extracts IP addresses from serverHost (IPv4, IPv6, bracketed or FQDN).
+// ParseServerIPs extracts IP addresses from serverHost (single host or
+// comma-separated list for Auto mode: IPv4, IPv6, bracketed or FQDN).
 func ParseServerIPs(serverHost string) []string {
-	trimmed := strings.TrimSpace(serverHost)
-	cleanHost := strings.Trim(trimmed, "[]")
-	if host, _, err := net.SplitHostPort(trimmed); err == nil {
-		cleanHost = strings.Trim(host, "[]")
-	}
 	var serverIPs []string
-	if ip := net.ParseIP(cleanHost); ip != nil {
-		serverIPs = append(serverIPs, ip.String())
-	} else if cleanHost != "" {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if ips, err := core.ResolveHost(ctx, cleanHost); err == nil {
-			for _, ip := range ips {
-				if ip != nil {
-					serverIPs = append(serverIPs, ip.String())
+	seen := make(map[string]bool)
+	for _, part := range strings.Split(serverHost, ",") {
+		trimmed := strings.TrimSpace(part)
+		if trimmed == "" {
+			continue
+		}
+		cleanHost := strings.Trim(trimmed, "[]")
+		if host, _, err := net.SplitHostPort(trimmed); err == nil {
+			cleanHost = strings.Trim(host, "[]")
+		}
+		if ip := net.ParseIP(cleanHost); ip != nil {
+			s := ip.String()
+			if !seen[s] {
+				seen[s] = true
+				serverIPs = append(serverIPs, s)
+			}
+		} else if cleanHost != "" {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ips, err := core.ResolveHost(ctx, cleanHost)
+			cancel()
+			if err == nil {
+				for _, ip := range ips {
+					if ip != nil {
+						s := ip.String()
+						if !seen[s] {
+							seen[s] = true
+							serverIPs = append(serverIPs, s)
+						}
+					}
 				}
 			}
 		}
@@ -145,9 +168,9 @@ func (f *FirewallManager) EnableKillSwitch(serverHost string) error {
 	}
 
 	var err error
-	if _, errPath := exec.LookPath("nft"); errPath == nil {
+	if _, errPath := lookFirewallPath("nft"); errPath == nil {
 		err = f.enableNftables(serverIPs)
-	} else if _, errPath := exec.LookPath("iptables"); errPath == nil {
+	} else if _, errPath := lookFirewallPath("iptables"); errPath == nil {
 		err = f.enableIptables(serverIPs)
 	} else {
 		return fmt.Errorf("neither nftables nor iptables found on system")
@@ -160,7 +183,7 @@ func (f *FirewallManager) EnableKillSwitch(serverHost string) error {
 
 	if f.userDataDir != "" {
 		marker := f.markerPath(f.userDataDir)
-		_ = os.WriteFile(marker, []byte(time.Now().Format(time.RFC3339)), 0644)
+		_ = os.WriteFile(marker, []byte(time.Now().Format(time.RFC3339)), 0600)
 	}
 	return nil
 }
@@ -168,7 +191,7 @@ func (f *FirewallManager) EnableKillSwitch(serverHost string) error {
 func (f *FirewallManager) enableNftables(serverIPs []string) error {
 	rules := BuildNftablesRules(serverIPs)
 	script := strings.Join(rules, "\n") + "\n"
-	if out, err := runFirewallCmdInput([]byte(script), "nft", "-f", "-"); err != nil {
+	if out, err := execFirewallCmdInput([]byte(script), "nft", "-f", "-"); err != nil {
 		_ = f.DisableKillSwitch()
 		return fmt.Errorf("nft -f - failed: %w (output: %s)", err, string(out))
 	}
@@ -179,15 +202,15 @@ func (f *FirewallManager) enableIptables(serverIPs []string) error {
 	ipv4Commands, ipv6Commands := BuildIptablesCommands(serverIPs)
 
 	for _, args := range ipv4Commands {
-		if out, err := runFirewallCmd(args[0], args[1:]...); err != nil {
+		if out, err := execFirewallCmd(args[0], args[1:]...); err != nil {
 			_ = f.DisableKillSwitch()
 			return fmt.Errorf("iptables %s failed: %w (output: %s)", strings.Join(args[1:], " "), err, string(out))
 		}
 	}
 
-	if _, errPath := exec.LookPath("ip6tables"); errPath == nil {
+	if _, errPath := lookFirewallPath("ip6tables"); errPath == nil {
 		for _, args := range ipv6Commands {
-			if out, err := runFirewallCmd(args[0], args[1:]...); err != nil {
+			if out, err := execFirewallCmd(args[0], args[1:]...); err != nil {
 				_ = f.DisableKillSwitch()
 				return fmt.Errorf("ip6tables %s failed: %w (output: %s)", strings.Join(args[1:], " "), err, string(out))
 			}
@@ -197,18 +220,53 @@ func (f *FirewallManager) enableIptables(serverIPs []string) error {
 	return nil
 }
 
+func (f *FirewallManager) hasMarker() bool {
+	if f.userDataDir == "" {
+		return false
+	}
+	_, err := os.Stat(f.markerPath(f.userDataDir))
+	return err == nil
+}
+
+func runFirewallCheckWithRetry(name string, args ...string) ([]byte, error) {
+	out, err := execFirewallCmd(name, args...)
+	if errors.Is(err, context.DeadlineExceeded) {
+		out, err = execFirewallCmd(name, args...)
+	}
+	return out, err
+}
+
 func (f *FirewallManager) RulesPresent() bool {
-	if _, err := exec.LookPath("nft"); err == nil {
-		out, err := runFirewallCmd("nft", "list", "table", "inet", "neobox_killswitch")
+	timedOut := false
+	if _, err := lookFirewallPath("nft"); err == nil {
+		out, err := runFirewallCheckWithRetry("nft", "list", "table", "inet", "neobox_killswitch")
 		if err == nil && len(out) > 0 {
 			return true
 		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			timedOut = true
+		}
 	}
-	if _, err := exec.LookPath("iptables"); err == nil {
-		_, err := runFirewallCmd("iptables", "-w", "2", "-C", "OUTPUT", "-j", "NEOBOX_KILLSWITCH")
+	if _, err := lookFirewallPath("iptables"); err == nil {
+		_, err := runFirewallCheckWithRetry("iptables", "-w", "2", "-C", "OUTPUT", "-j", "NEOBOX_KILLSWITCH")
 		if err == nil {
 			return true
 		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			timedOut = true
+		}
+	}
+	if _, err := lookFirewallPath("ip6tables"); err == nil {
+		_, err := runFirewallCheckWithRetry("ip6tables", "-w", "2", "-C", "OUTPUT", "-j", "NEOBOX_KILLSWITCH")
+		if err == nil {
+			return true
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			timedOut = true
+		}
+	}
+	if timedOut && f.hasMarker() {
+		return true
 	}
 	return false
 }
@@ -232,10 +290,10 @@ func BuildIPv6LeakProtectionRules() []string {
 }
 
 func (f *FirewallManager) EnableIPv6LeakProtection() error {
-	if _, err := exec.LookPath("nft"); err == nil {
+	if _, err := lookFirewallPath("nft"); err == nil {
 		rules := BuildIPv6LeakProtectionRules()
 		script := strings.Join(rules, "\n") + "\n"
-		if out, err := runFirewallCmdInput([]byte(script), "nft", "-f", "-"); err != nil {
+		if out, err := execFirewallCmdInput([]byte(script), "nft", "-f", "-"); err != nil {
 			return fmt.Errorf("enable IPv6 leak guard failed: %w (output: %s)", err, string(out))
 		}
 	}
@@ -243,45 +301,64 @@ func (f *FirewallManager) EnableIPv6LeakProtection() error {
 }
 
 func (f *FirewallManager) DisableIPv6LeakProtection() error {
-	if _, err := exec.LookPath("nft"); err == nil {
+	if _, err := lookFirewallPath("nft"); err == nil {
 		const disarmScript = "add table inet neobox_ipv6_guard\ndelete table inet neobox_ipv6_guard\n"
-		_, _ = runFirewallCmdInput([]byte(disarmScript), "nft", "-f", "-")
+		if out, err := execFirewallCmdInput([]byte(disarmScript), "nft", "-f", "-"); err != nil {
+			return fmt.Errorf("disable IPv6 leak guard failed: %w (output: %s)", err, strings.TrimSpace(string(out)))
+		}
 	}
 	return nil
 }
 
 func (f *FirewallManager) DisableKillSwitch() error {
-	if _, err := exec.LookPath("nft"); err == nil {
+	var errs []error
+	if _, err := lookFirewallPath("nft"); err == nil {
 		// Atomic idempotent disarm via stdin: create if missing, then delete.
 		// Guarantees returncode 0 without spewing "table does not exist" errors.
 		const disarmScript = "add table inet neobox_killswitch\ndelete table inet neobox_killswitch\nadd table inet neobox_ipv6_guard\ndelete table inet neobox_ipv6_guard\n"
-		_, _ = runFirewallCmdInput([]byte(disarmScript), "nft", "-f", "-")
+		if out, err := execFirewallCmdInput([]byte(disarmScript), "nft", "-f", "-"); err != nil {
+			errs = append(errs, fmt.Errorf("nft disarm failed: %w (output: %s)", err, strings.TrimSpace(string(out))))
+		}
 	}
 	// Only invoke legacy iptables cleanup if iptables is present AND rules are actually registered.
-	if _, err := exec.LookPath("iptables"); err == nil {
-		if _, checkErr := runFirewallCmd("iptables", "-w", "2", "-C", "OUTPUT", "-j", "NEOBOX_KILLSWITCH"); checkErr == nil {
-			_, _ = runFirewallCmd("iptables", "-w", "2", "-D", "OUTPUT", "-j", "NEOBOX_KILLSWITCH")
-			_, _ = runFirewallCmd("iptables", "-w", "2", "-F", "NEOBOX_KILLSWITCH")
-			_, _ = runFirewallCmd("iptables", "-w", "2", "-X", "NEOBOX_KILLSWITCH")
+	for _, bin := range []string{"iptables", "ip6tables"} {
+		if _, err := lookFirewallPath(bin); err == nil {
+			if _, checkErr := execFirewallCmd(bin, "-w", "2", "-C", "OUTPUT", "-j", "NEOBOX_KILLSWITCH"); checkErr == nil {
+				for _, action := range []string{"-D", "-F", "-X"} {
+					var args []string
+					if action == "-D" {
+						args = []string{"-w", "2", "-D", "OUTPUT", "-j", "NEOBOX_KILLSWITCH"}
+					} else {
+						args = []string{"-w", "2", action, "NEOBOX_KILLSWITCH"}
+					}
+					if out, err := execFirewallCmd(bin, args...); err != nil {
+						errs = append(errs, fmt.Errorf("%s %s failed: %w (output: %s)", bin, action, err, strings.TrimSpace(string(out))))
+					}
+				}
+			}
 		}
 	}
-	if _, err := exec.LookPath("ip6tables"); err == nil {
-		if _, checkErr := runFirewallCmd("ip6tables", "-w", "2", "-C", "OUTPUT", "-j", "NEOBOX_KILLSWITCH"); checkErr == nil {
-			_, _ = runFirewallCmd("ip6tables", "-w", "2", "-D", "OUTPUT", "-j", "NEOBOX_KILLSWITCH")
-			_, _ = runFirewallCmd("ip6tables", "-w", "2", "-F", "NEOBOX_KILLSWITCH")
-			_, _ = runFirewallCmd("ip6tables", "-w", "2", "-X", "NEOBOX_KILLSWITCH")
-		}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
 	}
 	if f.userDataDir != "" {
-		_ = os.Remove(f.markerPath(f.userDataDir))
+		if err := os.Remove(f.markerPath(f.userDataDir)); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("remove killswitch marker: %w", err)
+		}
 	}
 	return nil
 }
 
-func (f *FirewallManager) RecoverKillSwitch(userDataDir string) {
+func (f *FirewallManager) RecoverKillSwitch(userDataDir string) error {
 	marker := f.markerPath(userDataDir)
-	if _, err := os.Stat(marker); err == nil {
-		_ = f.DisableKillSwitch()
-		_ = os.Remove(marker)
+	if _, err := os.Stat(marker); err != nil {
+		return nil
 	}
+	if err := f.DisableKillSwitch(); err != nil {
+		return err
+	}
+	if err := os.Remove(marker); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
 }

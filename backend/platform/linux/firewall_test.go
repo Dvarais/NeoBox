@@ -9,6 +9,7 @@ import (
 )
 
 func TestFirewallMarkerRecovery(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
 	tmpDir := t.TempDir()
 	marker := filepath.Join(tmpDir, "killswitch.active")
 	if err := os.WriteFile(marker, []byte("active"), 0644); err != nil {
@@ -16,7 +17,9 @@ func TestFirewallMarkerRecovery(t *testing.T) {
 	}
 
 	fw := &linux.FirewallManager{}
-	fw.RecoverKillSwitch(tmpDir)
+	if err := fw.RecoverKillSwitch(tmpDir); err != nil {
+		t.Fatalf("RecoverKillSwitch failed: %v", err)
+	}
 
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
 		t.Fatalf("expected marker to be removed during recovery")
@@ -24,6 +27,7 @@ func TestFirewallMarkerRecovery(t *testing.T) {
 }
 
 func TestFirewallMarkerLifecycle(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
 	tmpDir := t.TempDir()
 	fw := &linux.FirewallManager{}
 	fw.SetUserDataDir(tmpDir)

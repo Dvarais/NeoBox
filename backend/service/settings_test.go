@@ -3,15 +3,37 @@ package service
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
-	"NeoBox/backend/security"
 	"NeoBox/backend/storage"
 )
+
+type memoryAutostartDriver struct {
+	entries map[string]string
+}
+
+func (m *memoryAutostartDriver) target(name string) string {
+	return m.entries[name]
+}
+
+func (m *memoryAutostartDriver) setup(name, exePath string) error {
+	if m.entries == nil {
+		m.entries = make(map[string]string)
+	}
+	m.entries[name] = `"` + exePath + `"`
+	return nil
+}
+
+func (m *memoryAutostartDriver) remove(name string) error {
+	delete(m.entries, name)
+	return nil
+}
 
 // The credentials these tests look for on disk. Any of these appearing in
 // settings.json is the exact leak the split exists to prevent.
@@ -27,7 +49,9 @@ func newSettingsService(t *testing.T) *AppService {
 	if err := storage.Init(dir); err != nil {
 		t.Fatalf("storage.Init failed: %v", err)
 	}
-	return &AppService{userDataDir: dir}
+	s := &AppService{userDataDir: dir}
+	s.settings.autostart = &memoryAutostartDriver{}
+	return s
 }
 
 // readRaw returns the bytes on disk, failing the test if the file is missing.
@@ -451,10 +475,9 @@ func TestSecretSettingKeysAreCredentialFields(t *testing.T) {
 // Значение уезжает из-под приложения тремя способами (см. applyAutostart), и
 // каждый оставлял стоящую галку над автозапуском, которого нет.
 func TestApplyAutostartReconcilesTheRunKey(t *testing.T) {
-	if security.AutostartTarget(autostartName) != "" {
-		t.Skip("в реестре уже есть запись автозапуска NeoBox — тест её не тронет")
-	}
-	t.Cleanup(func() { _ = security.RemoveAutostart(autostartName) })
+	drv := &memoryAutostartDriver{}
+	s := &AppService{}
+	s.settings.autostart = drv
 
 	exePath, err := os.Executable()
 	if err != nil {
@@ -462,27 +485,102 @@ func TestApplyAutostartReconcilesTheRunKey(t *testing.T) {
 	}
 	quoted := `"` + exePath + `"`
 
-	applyAutostart(true)
-	if got := security.AutostartTarget(autostartName); got != quoted {
-		t.Fatalf("после включения в реестре %q, ожидалось %q", got, quoted)
+	s.applyAutostart(true)
+	if got := drv.target(autostartName); got != quoted {
+		t.Fatalf("after enabling autostart = %q, want %q", got, quoted)
 	}
 
-	// Путь, оставшийся от установки в другой каталог: значение есть, но ведёт
-	// не туда. Раньше проверка «значение присутствует» считала это исправным.
 	stale := filepath.Join(t.TempDir(), "stale.exe")
 	if err := os.WriteFile(stale, []byte("MZ"), 0644); err != nil {
-		t.Fatalf("подготовка файла: %v", err)
+		t.Fatalf("prepare stale file: %v", err)
 	}
-	if err := security.SetupAutostart(autostartName, stale); err != nil {
-		t.Fatalf("SetupAutostart: %v", err)
+	if err := drv.setup(autostartName, stale); err != nil {
+		t.Fatalf("setup stale: %v", err)
 	}
-	applyAutostart(true)
-	if got := security.AutostartTarget(autostartName); got != quoted {
-		t.Errorf("устаревший путь не переписан: %q", got)
+	s.applyAutostart(true)
+	if got := drv.target(autostartName); got != quoted {
+		t.Errorf("stale autostart target was not rewritten: %q", got)
 	}
 
-	applyAutostart(false)
-	if got := security.AutostartTarget(autostartName); got != "" {
-		t.Errorf("после выключения запись осталась: %q", got)
+	s.applyAutostart(false)
+	if got := drv.target(autostartName); got != "" {
+		t.Errorf("entry remained after disabling autostart: %q", got)
+	}
+}
+
+type failingAutostartDriver struct {
+	cur string
+}
+
+func (f *failingAutostartDriver) target(string) string { return f.cur }
+func (f *failingAutostartDriver) setup(string, string) error {
+	return errors.New("registry write denied")
+}
+func (f *failingAutostartDriver) remove(string) error {
+	return errors.New("registry delete denied")
+}
+
+func TestApplyAutostartWithLogsErrors(t *testing.T) {
+	s := newSettingsService(t)
+	s.logger.configure(s.userDataDir, false)
+
+	s.applyAutostartWith(&failingAutostartDriver{cur: ""}, true, `C:\NeoBox.exe`)
+	s.applyAutostartWith(&failingAutostartDriver{cur: `"C:\NeoBox.exe"`}, false, `C:\NeoBox.exe`)
+
+	recent := strings.Join(s.logger.recent(), "\n")
+	if !strings.Contains(recent, "autostart setup failed") {
+		t.Errorf("expected setup failure warning in AppLogger, got:\n%s", recent)
+	}
+	if !strings.Contains(recent, "autostart remove failed") {
+		t.Errorf("expected remove failure warning in AppLogger, got:\n%s", recent)
+	}
+}
+
+func TestReadTransferFileEnforcesMaxSize(t *testing.T) {
+	oversizedPath := filepath.Join(t.TempDir(), "oversized.json")
+	if err := os.WriteFile(oversizedPath, make([]byte, maxSettingsPayloadSize+1), 0600); err != nil {
+		t.Fatalf("write oversized file: %v", err)
+	}
+	if _, err := readTransferFile(oversizedPath); err == nil {
+		t.Fatal("expected readTransferFile to reject payload exceeding maxSettingsPayloadSize")
+	}
+
+	validPath := filepath.Join(t.TempDir(), "valid.json")
+	if err := os.WriteFile(validPath, []byte(`{"kind":"neobox-settings"}`), 0600); err != nil {
+		t.Fatalf("write valid file: %v", err)
+	}
+	got, err := readTransferFile(validPath)
+	if err != nil || len(got) == 0 {
+		t.Fatalf("readTransferFile valid failed: %v", err)
+	}
+}
+
+func TestSaveLogsWritesPrivateFileAndLogsErrors(t *testing.T) {
+	s := newSettingsService(t)
+	s.logger.configure(s.userDataDir, false)
+
+	logPath := s.SaveLogs("line 1\n")
+	if logPath == "" {
+		t.Fatal("SaveLogs returned empty path")
+	}
+	info, err := os.Stat(logPath)
+	if err != nil {
+		t.Fatalf("stat log file: %v", err)
+	}
+	if info.Mode().Perm()&0077 != 0 && os.Getenv("GOOS") == "linux" {
+		t.Errorf("expected private 0600 permissions, got %v", info.Mode().Perm())
+	}
+
+	// Unwritable path (userDataDir pointing to a regular file) must log warning and return "".
+	fileAsDir := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(fileAsDir, []byte("x"), 0600); err != nil {
+		t.Fatalf("seed blocker file: %v", err)
+	}
+	s.userDataDir = fileAsDir
+	if got := s.SaveLogs("line"); got != "" {
+		t.Errorf("expected empty path on mkdir failure, got %q", got)
+	}
+	if recent := strings.Join(s.logger.recent(), "\n"); !strings.Contains(recent, "failed to create logs directory") {
+		t.Errorf("expected SaveLogs failure warning in AppLogger, got:\n%s", recent)
 	}
 }

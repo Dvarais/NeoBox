@@ -34,6 +34,7 @@ type CoreManager struct {
 	cancel       context.CancelFunc
 	closeTimeout time.Duration
 	running      atomic.Bool
+	warnFn       func(format string, args ...interface{})
 }
 
 // NewCoreManager creates a new instance of CoreManager.
@@ -41,6 +42,13 @@ func NewCoreManager() *CoreManager {
 	return &CoreManager{
 		closeTimeout: DefaultCloseTimeout,
 	}
+}
+
+// SetWarnLogger sets a logger callback for non-fatal core lifecycle warnings.
+func (m *CoreManager) SetWarnLogger(fn func(format string, args ...interface{})) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.warnFn = fn
 }
 
 // SetCloseTimeout configures the teardown timeout (primarily for tests).
@@ -167,7 +175,9 @@ func (m *CoreManager) stopRaw() error {
 
 	if err := closeInstanceWithTimeout(inst, timeout); err != nil {
 		// Log the error/timeout but do NOT return it — a failed close must not block a restart.
-		fmt.Printf("[CoreManager] warning: sing-box Close(): %v\n", err)
+		if m.warnFn != nil {
+			m.warnFn("sing-box Close(): %v", err)
+		}
 	}
 	return nil
 }

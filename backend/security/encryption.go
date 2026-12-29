@@ -9,13 +9,15 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 var (
-	keyMu       sync.RWMutex
-	keyFilePath string
-	cachedKey   []byte
+	keyMu        sync.RWMutex
+	keyFilePath  string
+	cachedKey    []byte
+	vaultDataDir atomic.Value
 )
 
 // InitEncryption must be called once at startup with the user data directory.
@@ -25,20 +27,81 @@ var (
 // only the same user on the same machine can unseal it. That is what makes it
 // useless to a stealer that simply copies files out of AppData.
 func InitEncryption(dataDir string) error {
+	vaultDataDir.Store(dataDir)
+	targetPath := filepath.Join(dataDir, "key.bin")
 	keyMu.Lock()
-	if keyFilePath == "" {
-		keyFilePath = filepath.Join(dataDir, "key.bin")
+	if keyFilePath != targetPath {
+		if len(cachedKey) > 0 {
+			zeroBytes(cachedKey)
+			_ = UnlockMemory(cachedKey)
+			cachedKey = nil
+		}
+		keyFilePath = targetPath
 	}
 	keyMu.Unlock()
 	_, err := loadOrCreateKey()
 	return err
 }
 
-// loadOrCreateKey returns the cached key, loading from disk or generating it on first call.
+func getVaultDataDir() string {
+	v, _ := vaultDataDir.Load().(string)
+	return v
+}
+
+func cloneKey(src []byte) []byte {
+	dst := make([]byte, len(src))
+	copy(dst, src)
+	return dst
+}
+
+func zeroBytes(b []byte) {
+	for i := range b {
+		b[i] = 0
+	}
+}
+
+func writeKeyAtomic(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, "key.bin.*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+	}
+	if err := tmp.Chmod(0600); err != nil {
+		cleanup()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
+}
+
+// loadOrCreateKey returns a defensive copy of the cached key, loading from disk or generating it on first call.
 func loadOrCreateKey() ([]byte, error) {
 	keyMu.RLock()
 	if len(cachedKey) == 32 {
-		k := cachedKey
+		k := cloneKey(cachedKey)
 		keyMu.RUnlock()
 		return k, nil
 	}
@@ -49,7 +112,7 @@ func loadOrCreateKey() ([]byte, error) {
 
 	// Double-check after acquiring write lock
 	if len(cachedKey) == 32 {
-		return cachedKey, nil
+		return cloneKey(cachedKey), nil
 	}
 
 	if keyFilePath == "" {
@@ -62,7 +125,10 @@ func loadOrCreateKey() ([]byte, error) {
 		decrypted, decErr := dpapiUnprotect(protectedData)
 		if decErr == nil && len(decrypted) == 32 {
 			cachedKey = decrypted
-			return cachedKey, nil
+			if lockErr := LockMemory(cachedKey); lockErr != nil {
+				fmt.Printf("[encryption] warning: failed to lock key in memory: %v\n", lockErr)
+			}
+			return cloneKey(cachedKey), nil
 		}
 		// The key could not be unsealed. A new one is generated below, and
 		// everything sealed with the old one becomes unreadable — subscriptions,
@@ -89,10 +155,12 @@ func loadOrCreateKey() ([]byte, error) {
 	// Protect the key using Windows DPAPI before saving
 	protected, protectErr := dpapiProtect(newKey)
 	if protectErr != nil {
+		zeroBytes(newKey)
 		return nil, fmt.Errorf("failed to protect encryption key with DPAPI: %w", protectErr)
 	}
 
-	if err := os.WriteFile(keyFilePath, protected, 0600); err != nil {
+	if err := writeKeyAtomic(keyFilePath, protected); err != nil {
+		zeroBytes(newKey)
 		return nil, fmt.Errorf("failed to save encrypted key: %w", err)
 	}
 
@@ -108,7 +176,7 @@ func loadOrCreateKey() ([]byte, error) {
 		fmt.Printf("[encryption] warning: failed to lock key in memory: %v\n", lockErr)
 	}
 
-	return cachedKey, nil
+	return cloneKey(cachedKey), nil
 }
 
 // preserveUnreadableKey renames a key file that could not be unsealed, so the
@@ -134,6 +202,7 @@ func Encrypt(data []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer zeroBytes(key)
 
 	block, err := aes.NewCipher(key)
 	if err != nil {
@@ -166,6 +235,7 @@ func Decrypt(data []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer zeroBytes(key)
 
 	block, err := aes.NewCipher(key)
 	if err != nil {
@@ -198,17 +268,13 @@ func SecureWipe() {
 	keyMu.Lock()
 	defer keyMu.Unlock()
 	if len(cachedKey) > 0 {
-		// Unlock memory before wiping (allows paging again)
-		_ = UnlockMemory(cachedKey)
-
-		// Overwrite with random data multiple times
+		// Overwrite with random data multiple times while still pinned in RAM
 		for i := 0; i < 3; i++ {
 			_, _ = rand.Read(cachedKey)
 		}
-		// Final zero fill
-		for i := range cachedKey {
-			cachedKey[i] = 0
-		}
+		// Final zero fill BEFORE unlocking memory so plaintext never hits swap
+		zeroBytes(cachedKey)
+		_ = UnlockMemory(cachedKey)
 		cachedKey = nil
 	}
 }

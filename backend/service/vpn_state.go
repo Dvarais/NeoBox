@@ -1,7 +1,5 @@
 package service
 
-
-
 // VPNState represents the lifecycle phase of the VPN connection.
 type VPNState int32
 
@@ -31,27 +29,18 @@ func (s VPNState) String() string {
 	}
 }
 
-// GetVPNState returns the current VPN connection lifecycle state.
-//
-// [INTERNET SEARCH PATTERN]:
-// Uses atomic.Int32 load to provide non-blocking, lock-free state reads
-// by UI, tray, and connection monitors without thread parking or mutex contention.
-func (s *AppService) GetVPNState() VPNState {
-	return VPNState(s.vpnState.Load())
+func (s *AppService) getVPNState() VPNState {
+	return VPNState(s.vpn.vpnState.Load())
 }
 
-// setVPNState stores the new VPN state atomically.
 func (s *AppService) setVPNState(st VPNState) {
-	s.vpnState.Store(int32(st))
+	s.vpn.vpnState.Store(int32(st))
 }
 
-// casVPNState atomically compares and swaps state from expected to next.
-// Returns true if swap was successful.
 func (s *AppService) casVPNState(expected, next VPNState) bool {
-	return s.vpnState.CompareAndSwap(int32(expected), int32(next))
+	return s.vpn.vpnState.CompareAndSwap(int32(expected), int32(next))
 }
 
-// IsVPNConnected reports whether the VPN connection is in the Connected state.
-func (s *AppService) IsVPNConnected() bool {
-	return s.GetVPNState() == VPNStateConnected
+func (s *AppService) isVPNConnected() bool {
+	return s.getVPNState() == VPNStateConnected
 }

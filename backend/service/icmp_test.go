@@ -3,6 +3,7 @@
 package service
 
 import (
+	"context"
 	"testing"
 	"time"
 )
@@ -11,7 +12,7 @@ import (
 // deterministic while still exercising the real iphlpapi call — the part where
 // a wrong struct layout or byte order would show up.
 func TestICMPEchoLoopback(t *testing.T) {
-	rtt := icmpEchoLatency("127.0.0.1", 2*time.Second)
+	rtt := icmpEchoLatency(context.Background(), "127.0.0.1", 2*time.Second)
 	if rtt < 0 {
 		t.Fatalf("icmpEchoLatency(127.0.0.1) = %d, want a round-trip time", rtt)
 	}
@@ -26,8 +27,24 @@ func TestICMPEchoUnreachable(t *testing.T) {
 	// outright. Documentation ranges are a poorer choice than they look: a
 	// router on the path may answer for them, which it did while this was
 	// being written.
-	if rtt := icmpEchoLatency("240.0.0.1", 500*time.Millisecond); rtt != -1 {
+	if rtt := icmpEchoLatency(context.Background(), "240.0.0.1", 500*time.Millisecond); rtt != -1 {
 		t.Errorf("icmpEchoLatency(unreachable) = %d, want -1", rtt)
+	}
+}
+
+func TestICMPEchoLatencyContextCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(20*time.Millisecond, cancel)
+
+	start := time.Now()
+	rtt := icmpEchoLatency(ctx, "240.0.0.1", 5*time.Second)
+	elapsed := time.Since(start)
+
+	if rtt != -1 {
+		t.Fatalf("icmpEchoLatency with cancelled ctx = %d, want -1", rtt)
+	}
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("icmpEchoLatency blocked %v after context cancellation, expected prompt abort", elapsed)
 	}
 }
 
@@ -52,20 +69,5 @@ func TestPingServer_DeadNodesReturnMinusOne(t *testing.T) {
 	// Invalid link: must return -1
 	if rtt := s.PingServer("not-a-link"); rtt != -1 {
 		t.Errorf("PingServer(invalid) = %d, want -1", rtt)
-	}
-}
-
-func TestResolveIPv4(t *testing.T) {
-	ip, err := resolveIPv4("127.0.0.1", time.Second)
-	if err != nil {
-		t.Fatalf("resolveIPv4(127.0.0.1): %v", err)
-	}
-	if len(ip) != 4 || ip[0] != 127 || ip[3] != 1 {
-		t.Errorf("resolveIPv4(127.0.0.1) = %v, want the four address bytes", ip)
-	}
-
-	// IPv6 needs a different API and is reported rather than silently timed.
-	if _, err := resolveIPv4("::1", time.Second); err == nil {
-		t.Error("resolveIPv4(::1) succeeded, want an error")
 	}
 }

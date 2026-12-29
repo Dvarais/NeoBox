@@ -8,7 +8,6 @@ import (
 
 type linuxPlatform struct {
 	paths      linux.PathManager
-	security   linux.SecurityManager
 	firewall   linux.FirewallManager
 	proxy      linux.ProxyManager
 	privileges linux.PrivilegeManager
@@ -19,7 +18,6 @@ type linuxPlatform struct {
 }
 
 func (p *linuxPlatform) Paths() PathManager           { return &p.paths }
-func (p *linuxPlatform) Security() SecurityManager     { return &p.security }
 func (p *linuxPlatform) Firewall() FirewallManager     { return &p.firewall }
 func (p *linuxPlatform) Proxy() ProxyManager           { return &p.proxy }
 func (p *linuxPlatform) Privileges() PrivilegeManager { return &p.privileges }

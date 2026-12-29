@@ -2,6 +2,7 @@ package core
 
 import (
 	"encoding/json"
+	"fmt"
 	"strconv"
 	"strings"
 )
@@ -137,46 +138,62 @@ func ServerEndpoint(outbound map[string]interface{}) (string, int) {
 	return strings.Trim(strings.TrimSpace(host), "[]"), portOf(outbound["server_port"])
 }
 
-// portOf reads a port out of a parsed outbound. ParseProxyLink always writes an
-// int, but the same maps are also built by decoding JSON — where a number
-// arrives as float64 — and from links that carried the port verbatim as text.
-// A port that fails to parse reads as 0, which every caller already treats as
-// "no usable endpoint".
-func portOf(value interface{}) int {
-	var port int
+// parseIntValue extracts an integer from numeric or string representations
+// produced by JSON decoding or URL parsing.
+func parseIntValue(value interface{}) (int, bool) {
 	switch p := value.(type) {
 	case int:
-		port = p
+		return p, true
 	case int64:
-		port = int(p)
+		return int(p), true
 	case int32:
-		port = int(p)
+		return int(p), true
 	case uint:
-		port = int(p)
+		return int(p), true
 	case uint16:
-		port = int(p)
+		return int(p), true
 	case uint32:
-		port = int(p)
+		return int(p), true
 	case uint64:
-		port = int(p)
+		return int(p), true
 	case float64:
-		port = int(p)
+		return int(p), true
 	case float32:
-		port = int(p)
+		return int(p), true
 	case json.Number:
 		if i, err := p.Int64(); err == nil {
-			port = int(i)
+			return int(i), true
 		}
 	case string:
-		var err error
-		port, err = strconv.Atoi(strings.TrimSpace(p))
-		if err != nil {
-			return 0
+		if i, err := strconv.Atoi(strings.TrimSpace(p)); err == nil {
+			return i, true
 		}
-	default:
-		return 0
 	}
-	if port < 1 || port > 65535 {
+	return 0, false
+}
+
+// parsePortOrDefault parses a URL port string, falling back to defaultPort only
+// when rawPort is empty. Malformed or out-of-range ports always return an error
+// instead of silently collapsing to 0 or a default.
+func parsePortOrDefault(rawPort string, defaultPort int) (int, error) {
+	trimmed := strings.TrimSpace(rawPort)
+	if trimmed == "" {
+		if defaultPort < 1 || defaultPort > 65535 {
+			return 0, fmt.Errorf("missing port")
+		}
+		return defaultPort, nil
+	}
+	port, err := strconv.Atoi(trimmed)
+	if err != nil || port < 1 || port > 65535 {
+		return 0, fmt.Errorf("invalid port %q", rawPort)
+	}
+	return port, nil
+}
+
+// portOf reads a valid TCP/UDP port out of a parsed outbound.
+func portOf(value interface{}) int {
+	port, ok := parseIntValue(value)
+	if !ok || port < 1 || port > 65535 {
 		return 0
 	}
 	return port

@@ -115,7 +115,7 @@ func TestParseProxyLink_HTTPTransport_VMess(t *testing.T) {
 }
 
 func TestParseProxyLink_ALPN_Hysteria2(t *testing.T) {
-	// Default Hysteria2 ALPN: hy2
+	// Default Hysteria2 ALPN: h3 (per sing-quic/hysteria2)
 	linkDefault := "hysteria2://password@example.com:443#hy2-test"
 	outboundDefault, err := ParseProxyLink(linkDefault)
 	if err != nil {
@@ -136,8 +136,8 @@ func TestParseProxyLink_ALPN_Hysteria2(t *testing.T) {
 		t.Fatalf("outbound tls alpn is missing or invalid")
 	}
 
-	if len(alpn) != 1 || alpn[0] != "hy2" {
-		t.Errorf("expected default Hysteria2 ALPN 'hy2', got '%v'", alpn)
+	if len(alpn) != 1 || alpn[0] != "h3" {
+		t.Errorf("expected default Hysteria2 ALPN 'h3', got '%v'", alpn)
 	}
 
 	// Custom Hysteria2 ALPN: h3,hy2
@@ -324,6 +324,44 @@ func TestUserVLESSLink_AndSelectorInterrupt(t *testing.T) {
 	}
 	if !foundURLTest {
 		t.Errorf("urltest outbound not found")
+	}
+}
+
+func TestParseProxyLink_RejectsMalformedPorts(t *testing.T) {
+	badLinks := []string{
+		"vless://00000000-0000-0000-0000-000000000001@1.1.1.1:abc?type=tcp#bad",
+		"vless://00000000-0000-0000-0000-000000000001@1.1.1.1:70000?type=tcp#bad",
+		"trojan://secret@1.1.1.1:0?type=tcp#bad",
+		"ss://aes-256-gcm:secret@1.1.1.1:notaport#bad",
+		"vmess://eyJ2IjoiMiIsInBzIjoiYmFkIiwiYWRkIjoiMS4xLjEuMSIsInBvcnQiOiJhYmMiLCJpZCI6IjAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDAwMSJ9",
+	}
+	for _, link := range badLinks {
+		if ob, err := ParseProxyLink(link); err == nil {
+			t.Errorf("ParseProxyLink(%q) unexpectedly succeeded: %+v", link, ob)
+		}
+	}
+}
+
+func TestParseXrayExtJSON_ReusesNodeLinks(t *testing.T) {
+	payload := `[{
+		"remarks": "ExtNode",
+		"outbounds": [{
+			"protocol": "vless",
+			"tag": "proxy",
+			"settings": {"vnext": [{"address": "1.2.3.4", "port": 443, "users": [{"id": "11111111-1111-1111-1111-111111111111", "flow": "xtls-rprx-vision"}]}]},
+			"streamSettings": {"network": "ws", "security": "tls", "tlsSettings": {"serverName": "cdn.example.com"}, "wsSettings": {"path": "/ws", "headers": {"Host": "cdn.example.com"}}}
+		}]
+	}]`
+	links := parseXrayExtJSON([]byte(payload))
+	if len(links) != 1 {
+		t.Fatalf("expected 1 link from parseXrayExtJSON, got %d (%v)", len(links), links)
+	}
+	ob, err := ParseProxyLink(links[0])
+	if err != nil {
+		t.Fatalf("ParseProxyLink failed on xray-ext output %q: %v", links[0], err)
+	}
+	if ob["server"] != "1.2.3.4" || ob["server_port"] != 443 || ob["tag"] != "ExtNode" {
+		t.Fatalf("unexpected parsed outbound: %+v", ob)
 	}
 }
 

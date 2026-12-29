@@ -2,7 +2,6 @@ package service
 
 import (
 	"encoding/json"
-	"fmt"
 	"path/filepath"
 
 	"NeoBox/backend/storage"
@@ -40,60 +39,48 @@ func (s *AppService) historyPath() string {
 // GetHistory отдаёт историю сессий строкой JSON. Отсутствующий файл — обычное
 // состояние на свежей установке, а не ошибка: возвращается пустой массив.
 func (s *AppService) GetHistory() string {
-	s.fileMu.Lock()
-	defer s.fileMu.Unlock()
+	s.settings.fileMu.Lock()
+	defer s.settings.fileMu.Unlock()
 
 	data, found, err := storage.ReadSecret(s.historyPath())
 	if err != nil {
-		fmt.Printf("[history] read error: %v\n", err)
+		s.logWarn("history", "read error: %v", err)
 		return "[]"
 	}
 	if !found {
 		return "[]"
 	}
-	// Разбор, а не json.Valid: файл, который разбирается, но содержит объект или
-	// строку вместо массива, прошёл бы проверку и сломал бы вкладку «История».
 	var entries []json.RawMessage
 	if err := json.Unmarshal(data, &entries); err != nil {
-		fmt.Println("[history] file contains invalid JSON — treating as empty")
+		s.logWarn("history", "file contains invalid JSON — treating as empty")
 		return "[]"
 	}
 	return string(data)
 }
 
-// SaveHistory шифрует и записывает историю. Возвращает false, если записать не
-// удалось, чтобы фронтенд не считал сохранённым то, чего на диске нет.
-//
-// Пустой список — законное значение: так выглядит нажатие «Очистить историю».
-// storage.WriteSecret отказывается писать пустое содержимое, поэтому пустой
-// массив уходит на диск как "[]" — два байта, но это именно запись, а не
-// пропуск, иначе очистка оставила бы прежний файл на месте.
 func (s *AppService) SaveHistory(historyJSON string) bool {
 	var entries []json.RawMessage
 	if err := json.Unmarshal([]byte(historyJSON), &entries); err != nil {
-		fmt.Println("[history] refusing to write invalid JSON")
+		s.logWarn("history", "refusing to write invalid JSON")
 		return false
 	}
 	if len(entries) > maxHistoryEntries {
 		entries = entries[:maxHistoryEntries]
 	}
-	// Вход "null" разбирается без ошибки в nil-срез, а nil-срез кодируется
-	// обратно в "null" — и следующее чтение получило бы не массив. Пустой
-	// список обязан остаться пустым списком.
 	if entries == nil {
 		entries = []json.RawMessage{}
 	}
 
 	data, err := json.Marshal(entries)
 	if err != nil {
-		fmt.Printf("[history] encode error: %v\n", err)
+		s.logError("history", "encode error: %v", err)
 		return false
 	}
 
-	s.fileMu.Lock()
-	defer s.fileMu.Unlock()
+	s.settings.fileMu.Lock()
+	defer s.settings.fileMu.Unlock()
 	if err := storage.WriteSecret(s.historyPath(), data); err != nil {
-		fmt.Printf("[history] write error: %v\n", err)
+		s.logError("history", "write error: %v", err)
 		return false
 	}
 	return true

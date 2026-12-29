@@ -8,10 +8,24 @@ import (
 	"strings"
 	"unsafe"
 
+	"NeoBox/backend/platform"
+	winplatform "NeoBox/backend/platform/windows"
 	"NeoBox/backend/security"
 
 	"golang.org/x/sys/windows"
 )
+
+// InvalidInstanceHandle is the sentinel handle returned when mutex acquisition fails on Windows.
+const InvalidInstanceHandle uintptr = 0
+
+// IsValidInstanceHandle reports whether h represents an acquired single-instance handle.
+func IsValidInstanceHandle(h uintptr) bool {
+	return h != InvalidInstanceHandle
+}
+
+func init() {
+	winplatform.RegisterBeforeExitHook(terminateWebViewChildren)
+}
 
 // Windows process concerns: elevation and the single-instance mutex.
 
@@ -40,6 +54,11 @@ import (
 // proxy, removing the Kill Switch, wiping the keys — because none of it will
 // happen after this returns. Nothing does.
 func ExitNow(code uint32) {
+	if p := platform.Current(); p != nil && p.Lifecycle() != nil {
+		p.Lifecycle().TerminateProcess(int(code))
+		return
+	}
+
 	// WebView2's process tree does not go away on its own, and least of all on
 	// this path: TerminateProcess runs no cleanup at all, so the browser process
 	// and the GPU process under it would be orphaned every single time. They
@@ -114,9 +133,14 @@ func (s *AppService) RequestAdmin() {
 		// ShellExecute failed (e.g. user declined UAC). Since we already closed the mutex,
 		// we must re-acquire it so this instance remains protected as the single instance.
 		if hasMutex {
-			s.stateMu.Lock()
-			s.mutexHandle, _ = AcquireSingleInstanceMutex()
-			s.stateMu.Unlock()
+			h, already := AcquireSingleInstanceMutex()
+			if already {
+				s.logInfo("elevation", "another instance acquired the single-instance lock during elevation; exiting")
+				s.quit()
+				security.MarkCleanExit("another instance is running")
+				ExitNow(0)
+			}
+			s.setMutexHandle(h)
 		}
 		return
 	}
@@ -127,12 +151,12 @@ func (s *AppService) RequestAdmin() {
 	// that can hang (and previously left a zombie process holding the mutex,
 	// which blocked the elevated relaunch entirely). So we do only the fast,
 	// synchronous cleanup of persistent OS state here, then exit at once.
-	s.SetQuitting(true)
+	s.setQuitting(true)
 	s.stopWatchdog()
 	if s.coreManager != nil {
 		_ = s.coreManager.Stop()
 	}
-	s.SetSystemProxy(false)
+	s.setSystemProxy(false)
 	s.disableKillSwitch()
 	security.MarkCleanExit("relaunch as administrator")
 	// Everything that outlives the process is done above; see ExitNow for why
@@ -140,17 +164,13 @@ func (s *AppService) RequestAdmin() {
 	ExitNow(0)
 }
 
-// SetMutexHandle sets the single instance mutex handle so it can be released on relaunch.
-func (s *AppService) SetMutexHandle(handle uintptr) {
+func (s *AppService) setMutexHandle(handle uintptr) {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
 	s.mutexHandle = handle
 }
 
-// MutexHandle returns the single-instance mutex this process currently holds, or
-// zero when it holds none. RequestAdmin can replace it, so this is the only
-// reliable way to name the live handle at shutdown.
-func (s *AppService) MutexHandle() uintptr {
+func (s *AppService) mutexHandleValue() uintptr {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
 	return s.mutexHandle

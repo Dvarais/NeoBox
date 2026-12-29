@@ -22,9 +22,57 @@ func safeAutostartName(taskName string) string {
 	}, taskName)
 }
 
-// resolveKillSwitchHost turns the VPN server address into the IPs that must stay
-// reachable while the kill switch is armed.
+// resolveKillSwitchHost turns one or more VPN server addresses (comma-separated
+// for multi-candidate Auto mode) into the IPs that must stay reachable while
+// the kill switch is armed.
 func resolveKillSwitchHost(serverHost string) ([]net.IP, error) {
+	parts := strings.Split(serverHost, ",")
+	var hosts []string
+	seenHost := make(map[string]bool, len(parts))
+	for _, p := range parts {
+		h := strings.TrimSpace(p)
+		if h == "" || seenHost[h] {
+			continue
+		}
+		seenHost[h] = true
+		hosts = append(hosts, h)
+	}
+	if len(hosts) == 0 {
+		return nil, fmt.Errorf("cannot arm the kill switch: no VPN server address to exempt")
+	}
+
+	var allIPs []net.IP
+	seenIP := make(map[string]bool)
+	var lastErr error
+
+	for _, host := range hosts {
+		resolved, err := resolveSingleKillSwitchHost(host)
+		if err != nil {
+			lastErr = err
+			if len(hosts) == 1 {
+				return nil, err
+			}
+			continue
+		}
+		for _, ip := range resolved {
+			key := ip.String()
+			if !seenIP[key] {
+				seenIP[key] = true
+				allIPs = append(allIPs, ip)
+			}
+		}
+	}
+
+	if len(allIPs) == 0 {
+		if lastErr != nil {
+			return nil, lastErr
+		}
+		return nil, fmt.Errorf("cannot arm the kill switch: no VPN server address to exempt")
+	}
+	return allIPs, nil
+}
+
+func resolveSingleKillSwitchHost(serverHost string) ([]net.IP, error) {
 	if serverHost == "" || serverHost == "127.0.0.1" || serverHost == "localhost" {
 		return nil, fmt.Errorf("cannot arm the kill switch: no VPN server address to exempt")
 	}

@@ -4,9 +4,23 @@ package windows
 
 import (
 	"os"
+	"sync"
 
 	"golang.org/x/sys/windows"
 )
+
+var (
+	beforeExitMu   sync.Mutex
+	beforeExitHook func()
+)
+
+// RegisterBeforeExitHook registers a cleanup callback (such as terminating
+// WebView2 child processes) to run immediately before ExitNow terminates the process.
+func RegisterBeforeExitHook(fn func()) {
+	beforeExitMu.Lock()
+	beforeExitHook = fn
+	beforeExitMu.Unlock()
+}
 
 // IsElevated checks whether the current process has Windows administrator privileges.
 func IsElevated() bool {
@@ -21,6 +35,21 @@ func IsElevated() bool {
 
 // ExitNow terminates the current process immediately without invoking exiting runtime handlers.
 func ExitNow(code int) {
-	_ = windows.TerminateProcess(windows.CurrentProcess(), uint32(code))
-	os.Exit(code)
+	ExitNowWith(code, func(c int) {
+		_ = windows.TerminateProcess(windows.CurrentProcess(), uint32(c))
+		os.Exit(c)
+	})
+}
+
+// ExitNowWith executes the registered before-exit hook and then invokes terminate.
+func ExitNowWith(code int, terminate func(int)) {
+	beforeExitMu.Lock()
+	hook := beforeExitHook
+	beforeExitMu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	if terminate != nil {
+		terminate(code)
+	}
 }

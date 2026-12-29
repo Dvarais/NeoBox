@@ -3,7 +3,6 @@
 package service
 
 import (
-	"fmt"
 	"time"
 	"unsafe"
 
@@ -20,7 +19,7 @@ func waitForShellTrayReady() {
 		}
 		time.Sleep(300 * time.Millisecond)
 	}
-	fmt.Println("[tray] notification area did not appear within the timeout; adding the icon anyway")
+	logPackage("", "WARN", "tray", "notification area did not appear within the timeout; adding the icon anyway")
 }
 
 var (

@@ -6,11 +6,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"NeoBox/backend/platform"
 )
 
 func linuxAutostartFilePath() (string, error) {
+	if configHome := os.Getenv("XDG_CONFIG_HOME"); configHome != "" {
+		return filepath.Join(configHome, "autostart", "neobox.desktop"), nil
+	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", err
@@ -46,18 +50,27 @@ func RemoveAutostart(taskName string) error {
 	if err != nil {
 		return err
 	}
-	_ = os.Remove(path)
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return err
+	}
 	return nil
 }
 
-// AutostartTarget returns the path in the autostart .desktop file if present.
+// AutostartTarget returns the Exec= command configured in the autostart .desktop file, or "" when absent.
 func AutostartTarget(taskName string) string {
 	path, err := linuxAutostartFilePath()
 	if err != nil {
 		return ""
 	}
-	if data, err := os.ReadFile(path); err == nil && len(data) > 0 {
-		return path
+	data, err := os.ReadFile(path)
+	if err != nil || len(data) == 0 {
+		return ""
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "Exec=") {
+			return strings.TrimSpace(strings.TrimPrefix(trimmed, "Exec="))
+		}
 	}
 	return ""
 }
@@ -84,9 +97,7 @@ func DisableKillSwitch() error {
 // KillSwitchRulesPresent on non-Windows checks if platform firewall rules exist.
 func KillSwitchRulesPresent() bool {
 	if p := platform.Current(); p != nil && p.Firewall() != nil {
-		if lm, ok := p.Firewall().(interface{ RulesPresent() bool }); ok {
-			return lm.RulesPresent()
-		}
+		return p.Firewall().RulesPresent()
 	}
 	return false
 }

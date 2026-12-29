@@ -4,8 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
-	"os"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -15,6 +14,9 @@ import (
 	"NeoBox/backend/i18n"
 	"NeoBox/backend/storage"
 )
+
+// fetchSubscriptionPayload is an injectable seam for tests.
+var fetchSubscriptionPayload = core.FetchSubscriptionPayloadContext
 
 // Subscriptions: encrypted storage, fetching and the auto-update scheduler.
 
@@ -91,14 +93,29 @@ func (sub Subscription) updateInterval() time.Duration {
 	return time.Duration(hours) * time.Hour
 }
 
+// isRemoteSubscriptionURL reports whether raw is an HTTP(S) URL with a non-empty host.
+// Local pseudo-sources such as "clipboard" or "qrcode" and malformed/non-HTTP URLs return false.
+func isRemoteSubscriptionURL(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	return (scheme == "http" || scheme == "https") && u.Hostname() != ""
+}
+
 // dueForUpdate сообщает, подошёл ли срок обновления к моменту now.
 //
 // Подписка, которая не обновлялась ни разу (UpdatedAt == 0), считается
 // просроченной: так ведёт себя и свежедобавленная, и пришедшая из сборки, где
 // отметок времени ещё не было.
 func (sub Subscription) dueForUpdate(now time.Time) bool {
-	if sub.URL == "" {
-		return false // из буфера обмена, обновлять неоткуда
+	if !isRemoteSubscriptionURL(sub.URL) {
+		return false // локальная подписка (clipboard, qrcode и т.п.), обновлять неоткуда
 	}
 	if sub.UpdatedAt == 0 {
 		return true
@@ -160,13 +177,19 @@ func (s *AppService) readSubscriptionsLocked() []byte {
 	data, found, err := storage.ReadSecret(s.subscriptionsPath())
 	if err != nil || !found || !json.Valid(data) || len(data) == 0 {
 		if err != nil {
-			fmt.Printf("[subscriptions] primary read error: %v — attempting fallback cache\n", err)
+			s.logWarn("subscriptions", "primary read error: %v — attempting fallback cache", err)
 		}
 		// Attempt fallback cache recovery
 		cacheData, cacheFound, cacheErr := storage.ReadSecret(s.subscriptionsCachePath())
-		if cacheErr == nil && cacheFound && json.Valid(cacheData) && len(cacheData) > 0 {
-			fmt.Println("[subscriptions] recovered valid subscriptions from fallback cache snapshot")
-			_ = storage.WriteSecret(s.subscriptionsPath(), cacheData)
+		if cacheErr != nil {
+			s.logWarn("subscriptions", "fallback cache read error: %v", cacheErr)
+			return nil
+		}
+		if cacheFound && json.Valid(cacheData) && len(cacheData) > 0 {
+			s.logInfo("subscriptions", "recovered valid subscriptions from fallback cache snapshot")
+			if writeErr := storage.WriteSecret(s.subscriptionsPath(), cacheData); writeErr != nil {
+				s.logWarn("subscriptions", "failed to restore primary subscriptions from cache: %v", writeErr)
+			}
 			return cacheData
 		}
 		return nil
@@ -175,14 +198,15 @@ func (s *AppService) readSubscriptionsLocked() []byte {
 }
 
 // GetSubscriptions returns the stored subscriptions as a JSON string.
+// If the primary subscriptions file is missing or corrupted, it transparently
+// recovers and restores it from the fallback cache snapshot.
 //
 // The file itself is encrypted at rest (AES-256-GCM under a DPAPI-protected
 // key) because it holds full proxy links — UUIDs and passwords — so it is NOT
 // user-editable, unlike settings.json.
-// NOTE: GetSubscriptions is a pure read — it never writes to disk.
 func (s *AppService) GetSubscriptions() string {
-	s.fileMu.Lock()
-	defer s.fileMu.Unlock()
+	s.settings.fileMu.Lock()
+	defer s.settings.fileMu.Unlock()
 	data := s.readSubscriptionsLocked()
 	if data == nil {
 		return "[]"
@@ -195,7 +219,9 @@ func (s *AppService) GetSubscriptions() string {
 	// Filter out the NeoBox Free bootstrap subscription in-memory only.
 	// NOTE: we do NOT write back to disk here — see purgeBootstrapSub().
 	var subs []Subscription
-	if err := json.Unmarshal(data, &subs); err == nil {
+	if err := json.Unmarshal(data, &subs); err != nil {
+		s.logWarn("subscriptions", "GetSubscriptions failed to unmarshal bootstrap check: %v", err)
+	} else {
 		hasBootstrap := false
 		cleanedSubs := subs[:0]
 		for _, sub := range subs {
@@ -224,34 +250,30 @@ func (s *AppService) SaveSubscriptions(subsJSON string) bool {
 	// Validate JSON before writing
 	srcBytes := []byte(subsJSON)
 	if !json.Valid(srcBytes) {
-		fmt.Println("[SaveSubscriptions] refusing to write invalid JSON")
+		s.logWarn("subscriptions", "SaveSubscriptions refusing to write invalid JSON")
 		return false
 	}
 
-	// Indent the payload before sealing it. The file on disk is ciphertext, but
-	// the plaintext stays readable for anyone debugging via an export.
 	var buf bytes.Buffer
 	out := srcBytes
 	if err := json.Indent(&buf, srcBytes, "", "  "); err == nil {
 		out = buf.Bytes()
 	}
 
-	s.fileMu.Lock()
+	s.settings.fileMu.Lock()
 	err := storage.WriteSecret(s.subscriptionsPath(), out)
 	if err == nil && hasValidSubscriptionLinks(out) {
-		_ = storage.WriteSecret(s.subscriptionsCachePath(), out)
+		if cacheErr := storage.WriteSecret(s.subscriptionsCachePath(), out); cacheErr != nil {
+			s.logWarn("subscriptions", "SaveSubscriptions cache write failed: %v", cacheErr)
+		}
 	}
-	s.fileMu.Unlock()
+	s.settings.fileMu.Unlock()
 	if err != nil {
-		fmt.Printf("[SaveSubscriptions] write failed: %v\n", err)
+		s.logError("subscriptions", "SaveSubscriptions write failed: %v", err)
 		return false
 	}
 
-	// Rebuild AFTER releasing fileMu. RebuildTrayServers takes fileMu itself to
-	// read the list back and then trayMu to apply it; doing that while still
-	// holding fileMu would nest the two locks and invert the ordering used by
-	// every other tray path.
-	s.RebuildTrayServers()
+	s.rebuildTrayServers()
 	return true
 }
 
@@ -279,14 +301,7 @@ func purgeBootstrapSub(subsJSON string) string {
 	return subsJSON
 }
 
-// FetchSubscription loads subscription contents from subscription URL.
-//
-// The error is returned rather than swallowed: Wails rejects the JavaScript
-// promise with its text, which is how the user finds out that a subscription
-// came back as a login page or in a format NeoBox cannot read. Silently
-// returning an empty list left the interface with nothing to say.
-func (s *AppService) FetchSubscription(url string) ([]string, error) {
-	ctx := s.context()
+func (s *AppService) withAllowInsecureHTTP(ctx context.Context) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -294,6 +309,17 @@ func (s *AppService) FetchSubscription(url string) ([]string, error) {
 	if err := json.Unmarshal([]byte(s.GetSettings()), &settings); err == nil && settings.AllowInsecureHttp {
 		ctx = core.WithAllowInsecureHTTP(ctx)
 	}
+	return ctx
+}
+
+// FetchSubscription loads subscription contents from subscription URL.
+//
+// The error is returned rather than swallowed: Wails rejects the JavaScript
+// promise with its text, which is how the user finds out that a subscription
+// came back as a login page or in a format NeoBox cannot read. Silently
+// returning an empty list left the interface with nothing to say.
+func (s *AppService) FetchSubscription(url string) ([]string, error) {
+	ctx := s.withAllowInsecureHTTP(s.context())
 	return core.FetchSubscriptionContext(ctx, url)
 }
 
@@ -305,14 +331,7 @@ type SubscriptionFetchResult struct {
 
 // FetchSubscriptionWithInfo loads subscription contents along with quota and expiration metadata.
 func (s *AppService) FetchSubscriptionWithInfo(url string) (*SubscriptionFetchResult, error) {
-	ctx := s.context()
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	var settings core.Settings
-	if err := json.Unmarshal([]byte(s.GetSettings()), &settings); err == nil && settings.AllowInsecureHttp {
-		ctx = core.WithAllowInsecureHTTP(ctx)
-	}
+	ctx := s.withAllowInsecureHTTP(s.context())
 	payload, err := core.FetchSubscriptionPayloadContext(ctx, url)
 	if err != nil {
 		return nil, err
@@ -357,19 +376,19 @@ func (s *AppService) ImportClipboard(text string) []string {
 //
 // The loop is context-driven so shutdown can stop it: the cancel function lives
 // in s.cancelAutoUpdate and is invoked by StopAutoUpdateScheduler.
-func (s *AppService) StartAutoUpdateScheduler() {
+func (s *AppService) startAutoUpdateScheduler() {
 	ctx, cancel := context.WithCancel(context.Background())
-	s.stateMu.Lock()
-	if s.cancelAutoUpdate != nil {
-		s.cancelAutoUpdate() // stop any previous scheduler
+	s.subs.mu.Lock()
+	if s.subs.cancelAutoUpdate != nil {
+		s.subs.cancelAutoUpdate() // stop any previous scheduler
 	}
-	s.cancelAutoUpdate = cancel
-	s.stateMu.Unlock()
+	s.subs.cancelAutoUpdate = cancel
+	s.subs.mu.Unlock()
 
 	go func() {
 		defer func() {
 			if r := recover(); r != nil {
-				fmt.Fprintf(os.Stderr, "[subscriptions] recovered panic in StartAutoUpdateScheduler: %v\n", r)
+				s.logError("subscriptions", "recovered panic in StartAutoUpdateScheduler: %v", r)
 			}
 		}()
 
@@ -391,7 +410,9 @@ func (s *AppService) StartAutoUpdateScheduler() {
 			var cfg struct {
 				AutoUpdateSubs bool `json:"autoUpdateSubs"`
 			}
-			_ = json.Unmarshal([]byte(s.GetSettings()), &cfg)
+			if err := json.Unmarshal([]byte(s.GetSettings()), &cfg); err != nil {
+				s.logWarn("subscriptions", "auto-update scheduler failed to parse settings: %v", err)
+			}
 
 			if cfg.AutoUpdateSubs {
 				s.updateDueSubscriptions(ctx)
@@ -415,12 +436,12 @@ func (s *AppService) updateDueSubscriptions(ctx context.Context) {
 
 // StopAutoUpdateScheduler stops the background auto-update goroutine.
 // Should be called during application shutdown.
-func (s *AppService) StopAutoUpdateScheduler() {
-	s.stateMu.Lock()
-	defer s.stateMu.Unlock()
-	if s.cancelAutoUpdate != nil {
-		s.cancelAutoUpdate()
-		s.cancelAutoUpdate = nil
+func (s *AppService) stopAutoUpdateScheduler() {
+	s.subs.mu.Lock()
+	defer s.subs.mu.Unlock()
+	if s.subs.cancelAutoUpdate != nil {
+		s.subs.cancelAutoUpdate()
+		s.subs.cancelAutoUpdate = nil
 	}
 }
 
@@ -459,12 +480,13 @@ func (s *AppService) refreshSubscriptions(ctx context.Context, want func(Subscri
 
 	var subs []Subscription
 	if err := json.Unmarshal([]byte(s.GetSubscriptions()), &subs); err != nil {
+		s.logWarn("subscriptions", "refreshSubscriptions failed to parse subscriptions: %v", err)
 		return
 	}
 
 	var targets []Subscription
 	for _, sub := range subs {
-		if sub.URL != "" && want(sub) {
+		if isRemoteSubscriptionURL(sub.URL) && want(sub) {
 			targets = append(targets, sub)
 		}
 	}
@@ -474,14 +496,10 @@ func (s *AppService) refreshSubscriptions(ctx context.Context, want func(Subscri
 
 	results := make(map[string]subFetch, len(targets))
 
-	fetchCtx := ctx
-	var settings core.Settings
-	if err := json.Unmarshal([]byte(s.GetSettings()), &settings); err == nil && settings.AllowInsecureHttp {
-		fetchCtx = core.WithAllowInsecureHTTP(ctx)
-	}
+	fetchCtx := s.withAllowInsecureHTTP(ctx)
 
 	fetchSingle := func(sub Subscription) subFetch {
-		payload, err := core.FetchSubscriptionPayloadContext(fetchCtx, sub.URL)
+		payload, err := fetchSubscriptionPayload(fetchCtx, sub.URL)
 		switch {
 		case err != nil:
 			return subFetch{Err: err.Error()}
@@ -511,16 +529,20 @@ func (s *AppService) refreshSubscriptions(ctx context.Context, want func(Subscri
 		var wg sync.WaitGroup
 		var mu sync.Mutex
 
+	fetchLoop:
 		for _, sub := range targets {
 			select {
 			case <-ctx.Done():
-				break
+				break fetchLoop
 			case sem <- struct{}{}:
 			}
 
 			wg.Add(1)
 			go func(targetSub Subscription) {
 				defer func() {
+					if r := recover(); r != nil {
+						s.logError("subscriptions", "recovered panic in refreshSubscriptions worker (%s): %v", targetSub.ID, r)
+					}
 					<-sem
 					wg.Done()
 				}()
@@ -562,12 +584,13 @@ type subFetch struct {
 // снимок: удалённая подписка возвращалась, добавленная исчезала. Сопоставление
 // идёт по ID, и подписка, которой на диске уже нет, просто пропускается.
 func (s *AppService) mergeFetchedSubscriptions(results map[string]subFetch) bool {
-	s.fileMu.Lock()
+	s.settings.fileMu.Lock()
 
 	var subs []Subscription
 	if data := s.readSubscriptionsLocked(); data != nil {
 		if err := json.Unmarshal(data, &subs); err != nil {
-			s.fileMu.Unlock()
+			s.logWarn("subscriptions", "mergeFetchedSubscriptions failed to unmarshal stored subscriptions: %v", err)
+			s.settings.fileMu.Unlock()
 			return false
 		}
 	}
@@ -604,27 +627,27 @@ func (s *AppService) mergeFetchedSubscriptions(results map[string]subFetch) bool
 		changed = true
 	}
 	if !changed {
-		s.fileMu.Unlock()
+		s.settings.fileMu.Unlock()
 		return false
 	}
 
 	out, err := json.MarshalIndent(subs, "", "  ")
 	if err != nil {
-		s.fileMu.Unlock()
+		s.settings.fileMu.Unlock()
 		return false
 	}
 	err = storage.WriteSecret(s.subscriptionsPath(), out)
 	if err == nil && hasValidSubscriptionLinks(out) {
-		_ = storage.WriteSecret(s.subscriptionsCachePath(), out)
+		if cacheErr := storage.WriteSecret(s.subscriptionsCachePath(), out); cacheErr != nil {
+			s.logWarn("subscriptions", "mergeFetchedSubscriptions cache write failed: %v", cacheErr)
+		}
 	}
-	s.fileMu.Unlock()
+	s.settings.fileMu.Unlock()
 	if err != nil {
-		fmt.Printf("[subscriptions] write failed: %v\n", err)
+		s.logError("subscriptions", "write failed: %v", err)
 		return false
 	}
 
-	// Вне fileMu: RebuildTrayServers берёт его сам, чтобы прочитать список
-	// обратно, и вложение здесь перевернуло бы порядок захвата.
-	s.RebuildTrayServers()
+	s.rebuildTrayServers()
 	return true
 }

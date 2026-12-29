@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"NeoBox/backend/security"
@@ -30,6 +31,8 @@ var envelopeMagic = []byte("NBOX\x01")
 // full proxy links — vless:// UUIDs, trojan:// and ss:// passwords — which is
 // exactly what an infostealer sweeping AppData is looking for.
 var secretFiles = []string{"subscriptions.json"}
+
+var protectFileFn = security.ProtectFile
 
 // Init prepares the encrypted-storage layer and must be called once at startup,
 // before any ReadSecret/WriteSecret call.
@@ -134,17 +137,42 @@ func migrateToEncrypted(path string) error {
 	return nil
 }
 
-// writeAtomic writes data to a temporary file in the same directory, flushes it
-// to stable storage, and renames it over path. A crash or power loss can then
-// only leave the old file or the new one — never a half-written blob, which for
-// an encrypted file would be indistinguishable from corruption and would cost
-// the user every stored subscription.
-func writeAtomic(path string, data []byte, restrictACL bool) error {
-	tmp := path + ".tmp"
+var (
+	pathLocksMu sync.Mutex
+	pathLocks   = make(map[string]*sync.Mutex)
+)
 
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+func lockForPath(path string) *sync.Mutex {
+	clean := filepath.Clean(path)
+	pathLocksMu.Lock()
+	mu, ok := pathLocks[clean]
+	if !ok {
+		mu = &sync.Mutex{}
+		pathLocks[clean] = mu
+	}
+	pathLocksMu.Unlock()
+	return mu
+}
+
+// writeAtomic writes data to a unique temporary file in the same directory,
+// flushes it to stable storage, and renames it over path under a per-path lock.
+func writeAtomic(path string, data []byte, restrictACL bool) error {
+	mu := lockForPath(path)
+	mu.Lock()
+	defer mu.Unlock()
+
+	dir := filepath.Dir(path)
+	base := filepath.Base(path)
+	f, err := os.CreateTemp(dir, base+".*.tmp")
 	if err != nil {
 		return fmt.Errorf("failed to create temp file: %w", err)
+	}
+	tmp := f.Name()
+
+	if err := f.Chmod(0600); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return fmt.Errorf("failed to chmod temp file: %w", err)
 	}
 	if _, err := f.Write(data); err != nil {
 		_ = f.Close()
@@ -163,16 +191,17 @@ func writeAtomic(path string, data []byte, restrictACL bool) error {
 
 	// Restrict the DACL before the rename, not after: os.Rename replaces the
 	// destination with this file, so an ACL applied to the old path would be
-	// discarded on the very next save.
+	// discarded on the very next save. For secret files, ACL failure must abort.
 	if restrictACL {
-		if err := security.ProtectFile(tmp); err != nil {
-			fmt.Printf("[storage] warning: failed to restrict ACL on %s: %v\n", filepath.Base(path), err)
+		if err := protectFileFn(tmp); err != nil {
+			_ = os.Remove(tmp)
+			return fmt.Errorf("failed to restrict ACL on %s: %w", base, err)
 		}
 	}
 
 	if err := os.Rename(tmp, path); err != nil {
 		_ = os.Remove(tmp)
-		return fmt.Errorf("failed to replace %s: %w", filepath.Base(path), err)
+		return fmt.Errorf("failed to replace %s: %w", base, err)
 	}
 	return nil
 }

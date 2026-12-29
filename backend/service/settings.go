@@ -57,7 +57,7 @@ func (s *AppService) readPlainSettingsLocked() map[string]interface{} {
 	data, err := os.ReadFile(s.settingsPath())
 	if err != nil {
 		if !os.IsNotExist(err) {
-			fmt.Printf("[settings] read error: %v\n", err)
+			s.logWarn("settings", "read error: %v", err)
 		}
 		return map[string]interface{}{}
 	}
@@ -67,7 +67,7 @@ func (s *AppService) readPlainSettingsLocked() map[string]interface{} {
 	// that parses but is not an object — an array or a bare string would other-
 	// wise pass validation and then break every consumer downstream.
 	if err := json.Unmarshal(data, &settings); err != nil || settings == nil {
-		fmt.Println("[settings] settings.json contains invalid JSON — returning defaults")
+		s.logWarn("settings", "settings.json contains invalid JSON — returning defaults")
 		return map[string]interface{}{}
 	}
 	return settings
@@ -95,7 +95,7 @@ func (s *AppService) writePlainSettingsLocked(settings map[string]interface{}) e
 func (s *AppService) readSecretSettingsLocked() map[string]interface{} {
 	data, found, err := storage.ReadSecret(s.statePath())
 	if err != nil {
-		fmt.Printf("[settings] state.json read error: %v\n", err)
+		s.logWarn("settings", "state.json read error: %v", err)
 		return map[string]interface{}{}
 	}
 	if !found {
@@ -104,7 +104,7 @@ func (s *AppService) readSecretSettingsLocked() map[string]interface{} {
 
 	var secrets map[string]interface{}
 	if err := json.Unmarshal(data, &secrets); err != nil || secrets == nil {
-		fmt.Println("[settings] state.json contains invalid JSON — treating as empty")
+		s.logWarn("settings", "state.json contains invalid JSON — treating as empty")
 		return map[string]interface{}{}
 	}
 	return secrets
@@ -149,8 +149,8 @@ func splitSecretSettings(settings map[string]interface{}) map[string]interface{}
 // settings.json exactly as it was, so the app keeps working off the plaintext
 // copy; the next save rewrites the file without those fields anyway.
 func (s *AppService) migrateSecretSettings() {
-	s.fileMu.Lock()
-	defer s.fileMu.Unlock()
+	s.settings.fileMu.Lock()
+	defer s.settings.fileMu.Unlock()
 
 	settings := s.readPlainSettingsLocked()
 	legacy := splitSecretSettings(settings)
@@ -169,16 +169,16 @@ func (s *AppService) migrateSecretSettings() {
 	}
 
 	if err := s.writeSecretSettingsLocked(secrets); err != nil {
-		fmt.Printf("[settings] warning: could not encrypt credentials from settings.json: %v\n", err)
+		s.logWarn("settings", "could not encrypt credentials from settings.json: %v", err)
 		return
 	}
 	// Only now is it safe to drop the plaintext copy — the encrypted file is on
 	// disk and readable.
 	if err := s.writePlainSettingsLocked(settings); err != nil {
-		fmt.Printf("[settings] warning: could not strip credentials from settings.json: %v\n", err)
+		s.logWarn("settings", "could not strip credentials from settings.json: %v", err)
 		return
 	}
-	fmt.Printf("[settings] moved %d credential field(s) from settings.json into encrypted state.json\n", len(legacy))
+	s.logInfo("settings", "moved %d credential field(s) from settings.json into encrypted state.json", len(legacy))
 }
 
 // foldCustomDirect переносит снятое поле «домены для прямого доступа» в
@@ -228,12 +228,12 @@ func foldCustomDirect(settings map[string]interface{}) bool {
 // у всех, кто развёл настройки по профилям. Повторного прогона поле не
 // переживает — foldCustomDirect его удаляет, — так что запуск идемпотентен.
 func (s *AppService) migrateCustomDirect() {
-	s.fileMu.Lock()
-	defer s.fileMu.Unlock()
+	s.settings.fileMu.Lock()
+	defer s.settings.fileMu.Unlock()
 
 	if settings := s.readPlainSettingsLocked(); foldCustomDirect(settings) {
 		if err := s.writePlainSettingsLocked(settings); err != nil {
-			fmt.Printf("[settings] warning: could not fold customDirect into custom rules: %v\n", err)
+			s.logWarn("settings", "could not fold customDirect into custom rules: %v", err)
 		}
 	}
 
@@ -251,42 +251,54 @@ func (s *AppService) migrateCustomDirect() {
 	}
 	if folded {
 		if err := s.writeSecretSettingsLocked(secrets); err != nil {
-			fmt.Printf("[settings] warning: could not fold customDirect in profiles: %v\n", err)
+			s.logWarn("settings", "could not fold customDirect in profiles: %v", err)
 		}
 	}
 }
 
-// autostartName is the Run-key value NeoBox registers itself under.
+type autostartDriver interface {
+	target(name string) string
+	setup(name, exePath string) error
+	remove(name string) error
+}
+
+type securityAutostartDriver struct{}
+
+func (securityAutostartDriver) target(name string) string         { return security.AutostartTarget(name) }
+func (securityAutostartDriver) setup(name, exePath string) error { return security.SetupAutostart(name, exePath) }
+func (securityAutostartDriver) remove(name string) error         { return security.RemoveAutostart(name) }
+
+func (s *AppService) autostart() autostartDriver {
+	if s.settings.autostart != nil {
+		return s.settings.autostart
+	}
+	return securityAutostartDriver{}
+}
+
 const autostartName = "NeoBox"
 
-// applyAutostart brings the Run key in line with the saved setting.
-//
-// Сверяется вся строка запуска, а не факт наличия значения, и делается это ещё
-// и при старте — потому что значение уезжает из-под приложения тремя разными
-// способами, и каждый оставлял стоящую галку «Запускать вместе с Windows» над
-// автозапуском, которого нет:
-//
-//   - установщик удаляет значение с именем «NeoBox», вычищая автозапуск
-//     Electron-версии, — а это ровно то имя, под которым регистрируется и эта;
-//   - переустановка в другой каталог оставляет в реестре прежний путь;
-//   - чистильщики реестра сносят записи Run пачками.
-//
-// Починка прежде была случайной: SaveSettings восстанавливал значение только
-// когда галка МЕНЯЛАСЬ, а она стояла и не менялась.
-func applyAutostart(want bool) {
+func (s *AppService) applyAutostart(want bool) {
 	exePath, err := os.Executable()
 	if err != nil {
+		s.logWarn("settings", "applyAutostart could not resolve executable path: %v", err)
 		return
 	}
-	// SetupAutostart берёт путь в кавычки — сравнивать надо с тем же видом.
+	s.applyAutostartWith(s.autostart(), want, exePath)
+}
+
+func (s *AppService) applyAutostartWith(drv autostartDriver, want bool, exePath string) {
 	wanted := "\"" + exePath + "\""
-	current := security.AutostartTarget(autostartName)
+	current := drv.target(autostartName)
 
 	switch {
 	case want && current != wanted:
-		_ = security.SetupAutostart(autostartName, exePath)
+		if err := drv.setup(autostartName, exePath); err != nil {
+			s.logWarn("settings", "autostart setup failed: %v", err)
+		}
 	case !want && current != "":
-		_ = security.RemoveAutostart(autostartName)
+		if err := drv.remove(autostartName); err != nil {
+			s.logWarn("settings", "autostart remove failed: %v", err)
+		}
 	}
 }
 
@@ -313,21 +325,18 @@ func (s *AppService) DNSResolverOwners() map[string]string {
 // disk; moving credentials out of settings.json is migrateSecretSettings' job
 // and happens once at startup.
 func (s *AppService) GetSettings() string {
-	s.fileMu.Lock()
-	defer s.fileMu.Unlock()
+	s.settings.fileMu.Lock()
+	defer s.settings.fileMu.Unlock()
 
 	settings := s.readPlainSettingsLocked()
 
-	// Overlay rather than merge-if-absent: if migration has not run or could not
-	// finish, settings.json may still hold a stale plaintext copy of these fields
-	// and the encrypted file is the authoritative one.
 	for key, value := range s.readSecretSettingsLocked() {
 		settings[key] = value
 	}
 
 	out, err := json.Marshal(settings)
 	if err != nil {
-		fmt.Printf("[GetSettings] encode error: %v\n", err)
+		s.logError("settings", "GetSettings encode error: %v", err)
 		return "{}"
 	}
 	return string(out)
@@ -335,64 +344,50 @@ func (s *AppService) GetSettings() string {
 
 const maxSettingsPayloadSize = 1024 * 1024 // 1 MB
 
-// SaveSettings splits the incoming settings and writes both halves: credentials
-// encrypted into state.json, everything else as plain, human-readable JSON.
-//
-// NOTE: the credential half is replaced wholesale, not merged. The frontend's
-// collectAndSaveSettings always sends the complete settings object, so a field
-// absent from settingsJSON means the user cleared it. Anything that saves a
-// partial object would erase their favourites.
 func (s *AppService) SaveSettings(settingsJSON string) bool {
 	if len(settingsJSON) > maxSettingsPayloadSize {
-		fmt.Printf("[SaveSettings] payload size %d exceeds limit of %d bytes\n", len(settingsJSON), maxSettingsPayloadSize)
+		s.logWarn("settings", "SaveSettings payload size %d exceeds limit of %d bytes", len(settingsJSON), maxSettingsPayloadSize)
 		return false
 	}
 
 	var settings map[string]interface{}
 	if err := json.Unmarshal([]byte(settingsJSON), &settings); err != nil || settings == nil {
-		fmt.Println("[SaveSettings] refusing to write invalid JSON")
+		s.logWarn("settings", "SaveSettings refusing to write invalid JSON")
 		return false
 	}
 
-	// Validate custom DNS if provided
 	if dnsVal, ok := settings["customDns"].(string); ok && strings.TrimSpace(dnsVal) != "" {
 		if reason := s.ValidateDNS(dnsVal); reason != "" {
-			fmt.Printf("[SaveSettings] invalid customDns %q: %s\n", dnsVal, reason)
+			s.logWarn("settings", "SaveSettings invalid customDns %q: %s", dnsVal, reason)
 			return false
 		}
 	}
 
-	// Validate mixed proxy port if provided
 	if mp, ok := settings["mixedPort"]; ok {
 		switch v := mp.(type) {
 		case float64:
 			if v < 1 || v > 65535 {
-				fmt.Printf("[SaveSettings] invalid mixedPort: %v\n", v)
+				s.logWarn("settings", "SaveSettings invalid mixedPort: %v", v)
 				return false
 			}
 		case string:
 			p, err := strconv.Atoi(v)
 			if err != nil || p < 1 || p > 65535 {
-				fmt.Printf("[SaveSettings] invalid mixedPort string: %v\n", v)
+				s.logWarn("settings", "SaveSettings invalid mixedPort string: %v", v)
 				return false
 			}
 		}
 	}
 
-	// Apply autostart update if needed based on settings changes. This touches the
-	// registry, not the settings files, so it needs no lock.
 	openAtLogin, _ := settings["openAtLogin"].(bool)
-	applyAutostart(openAtLogin)
+	s.applyAutostart(openAtLogin)
 
 	lang, hasLang := settings["language"].(string)
 	secrets := splitSecretSettings(settings)
 
 	if err := func() error {
-		s.fileMu.Lock()
-		defer s.fileMu.Unlock()
-		// Credentials first: if this fails the save is reported as failed and
-		// settings.json is left untouched, so the two files cannot drift apart
-		// with the user believing the save succeeded.
+		s.settings.fileMu.Lock()
+		defer s.settings.fileMu.Unlock()
 		if err := s.writeSecretSettingsLocked(secrets); err != nil {
 			return fmt.Errorf("failed to write encrypted state: %w", err)
 		}
@@ -401,19 +396,10 @@ func (s *AppService) SaveSettings(settingsJSON string) bool {
 		}
 		return nil
 	}(); err != nil {
-		fmt.Printf("[SaveSettings] %v\n", err)
+		s.logError("settings", "SaveSettings: %v", err)
 		return false
 	}
 
-	// Keep the backend's language in step with the interface. The tray menu,
-	// toasts and diagnostics are rendered in Go and never pass through the
-	// frontend's translation table, so this is what stops them being stuck in
-	// whatever language the app started in.
-	//
-	// This MUST stay outside the lock above. applyLanguage rebuilds the tray,
-	// and that path takes fileMu itself to read the subscriptions — calling it
-	// while holding fileMu deadlocked the app on every language switch, since
-	// sync.Mutex is not reentrant.
 	if hasLang {
 		s.applyLanguage(lang)
 	}

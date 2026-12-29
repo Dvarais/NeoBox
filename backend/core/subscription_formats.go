@@ -287,9 +287,8 @@ func (n *node) link() string {
 	}
 	link := u.String()
 	if n.name != "" {
-		// QueryEscape rather than the URL type's own fragment encoding, because
-		// ParseProxyLink reads the name back with url.QueryUnescape.
-		link += "#" + url.QueryEscape(n.name)
+		// PathEscape preserves '+' literally and matches ParseProxyLink's UnescapeOrKeep.
+		link += "#" + url.PathEscape(n.name)
 	}
 	return link
 }
@@ -303,6 +302,10 @@ func (n *node) vmessLink() string {
 	if network == "" {
 		network = "tcp"
 	}
+	scy := strings.ToLower(strings.TrimSpace(n.method))
+	if scy == "" {
+		scy = "auto"
+	}
 	data := map[string]interface{}{
 		"v":    "2",
 		"ps":   n.name,
@@ -310,7 +313,7 @@ func (n *node) vmessLink() string {
 		"port": strconv.Itoa(n.port),
 		"id":   n.uuid,
 		"aid":  "0",
-		"scy":  "auto",
+		"scy":  scy,
 		"net":  network,
 		"type": "none",
 	}
@@ -321,6 +324,12 @@ func (n *node) vmessLink() string {
 		}
 		if n.fingerprint != "" {
 			data["fp"] = n.fingerprint
+		}
+		if len(n.alpn) > 0 {
+			data["alpn"] = strings.Join(n.alpn, ",")
+		}
+		if n.insecure {
+			data["insecure"] = "1"
 		}
 	}
 	switch network {
@@ -393,6 +402,9 @@ func singboxOutboundToLink(ob map[string]interface{}) string {
 		username: fieldString(ob, "username"),
 		method:   fieldString(ob, "method"),
 		flow:     fieldString(ob, "flow"),
+	}
+	if n.protocol == "vmess" && n.method == "" {
+		n.method = fieldString(ob, "security")
 	}
 	if n.protocol == "shadowsocks" {
 		n.protocol = "ss"
@@ -635,14 +647,11 @@ func clashReserved(value interface{}) []int {
 		}
 		out := make([]int, 0, 3)
 		for _, item := range reserved {
-			switch b := item.(type) {
-			case int:
-				out = append(out, b)
-			case float64:
-				out = append(out, int(b))
-			default:
+			b, ok := parseIntValue(item)
+			if !ok || b < 0 || b > 255 {
 				return nil
 			}
+			out = append(out, b)
 		}
 		return out
 	case string:
@@ -719,34 +728,8 @@ func fieldString(m map[string]interface{}, key string) string {
 }
 
 func fieldInt(m map[string]interface{}, key string) int {
-	switch v := m[key].(type) {
-	case int:
-		return v
-	case int64:
-		return int(v)
-	case int32:
-		return int(v)
-	case uint:
-		return int(v)
-	case uint16:
-		return int(v)
-	case uint32:
-		return int(v)
-	case uint64:
-		return int(v)
-	case float64:
-		return int(v)
-	case float32:
-		return int(v)
-	case json.Number:
-		if n, err := v.Int64(); err == nil {
-			return int(n)
-		}
-	case string:
-		n, _ := strconv.Atoi(strings.TrimSpace(v))
-		return n
-	}
-	return 0
+	n, _ := parseIntValue(m[key])
+	return n
 }
 
 func fieldBool(m map[string]interface{}, key string) bool {

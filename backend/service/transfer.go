@@ -3,6 +3,8 @@ package service
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"time"
 
@@ -62,9 +64,9 @@ func (s *AppService) ExportSettings() (string, error) {
 		return "", errors.New(i18n.T(i18n.ErrWindowNotReady))
 	}
 
-	s.fileMu.Lock()
+	s.settings.fileMu.Lock()
 	settings := s.readPlainSettingsLocked()
-	s.fileMu.Unlock()
+	s.settings.fileMu.Unlock()
 
 	// Открытая половина не содержит учётных данных по построению, но полагаться
 	// на это вслепую нельзя: файл правится руками, а миграция со старых версий
@@ -125,7 +127,7 @@ func (s *AppService) ImportSettings() (string, error) {
 		return "", nil // отменено пользователем
 	}
 
-	raw, err := os.ReadFile(path)
+	raw, err := readTransferFile(path)
 	if err != nil {
 		return "", errors.New(i18n.T(i18n.ErrTransferRead, err))
 	}
@@ -182,6 +184,27 @@ func parseTransfer(raw []byte) (map[string]interface{}, error) {
 	// мигрируется при старте: импорт не должен молча терять маршруты.
 	foldCustomDirect(settings)
 	return settings, nil
+}
+
+func readTransferFile(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	if info, statErr := f.Stat(); statErr == nil && info.Size() > maxSettingsPayloadSize {
+		return nil, fmt.Errorf("settings file size %d exceeds limit of %d bytes", info.Size(), maxSettingsPayloadSize)
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(f, maxSettingsPayloadSize+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > maxSettingsPayloadSize {
+		return nil, fmt.Errorf("settings file size exceeds limit of %d bytes", maxSettingsPayloadSize)
+	}
+	return raw, nil
 }
 
 // marshalSettings кодирует настройки для SaveSettings, который принимает

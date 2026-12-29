@@ -2,6 +2,8 @@ package security
 
 import (
 	"bytes"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -92,6 +94,51 @@ func TestMachineCrypto_EmptyData(t *testing.T) {
 	res, err = machineUnprotectWithSecret(nil, secret)
 	if err != nil || res != nil {
 		t.Fatalf("expected (nil, nil) for nil ciphertext, got (%v, %v)", res, err)
+	}
+}
+
+func TestResolveVaultSaltDir(t *testing.T) {
+	if got := resolveVaultSaltDir("/custom/data", "/xdg", "/home/u"); got != "/custom/data" {
+		t.Fatalf("dataDir precedence failed: got %q", got)
+	}
+	wantXDG := filepath.Join("/xdg", "neobox")
+	if got := resolveVaultSaltDir("", "/xdg", "/home/u"); got != wantXDG {
+		t.Fatalf("XDG_CONFIG_HOME precedence failed: got %q, want %q", got, wantXDG)
+	}
+	wantHome := filepath.Join("/home/u", ".config", "neobox")
+	if got := resolveVaultSaltDir("", "", "/home/u"); got != wantHome {
+		t.Fatalf("home fallback failed: got %q, want %q", got, wantHome)
+	}
+	if got := resolveVaultSaltDir("", "", ""); got != "" {
+		t.Fatalf("expected empty when all empty, got %q", got)
+	}
+}
+
+func TestLoadOrCreateVaultEntropy_PersistsAndFailsWhenUnwritable(t *testing.T) {
+	dir := t.TempDir()
+	salt1, err := loadOrCreateVaultEntropy(dir)
+	if err != nil {
+		t.Fatalf("loadOrCreateVaultEntropy failed: %v", err)
+	}
+	if len(salt1) != 32 {
+		t.Fatalf("expected 32-byte salt, got %d", len(salt1))
+	}
+	salt2, err := loadOrCreateVaultEntropy(dir)
+	if err != nil {
+		t.Fatalf("second loadOrCreateVaultEntropy failed: %v", err)
+	}
+	if !bytes.Equal(salt1, salt2) {
+		t.Fatal("vault entropy was not persisted across calls")
+	}
+
+	// Point saltDir at an existing regular file so MkdirAll/write fails:
+	// must return an error and nil salt rather than mixing unsaved entropy.
+	blockingFile := filepath.Join(dir, "not-a-dir")
+	if err := os.WriteFile(blockingFile, []byte("x"), 0600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if badSalt, err := loadOrCreateVaultEntropy(blockingFile); err == nil || badSalt != nil {
+		t.Fatalf("expected error and nil salt when dir is unwritable, got (%v, %v)", badSalt, err)
 	}
 }
 

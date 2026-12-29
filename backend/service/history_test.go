@@ -158,9 +158,9 @@ func TestExportedSettingsCarryNoHistory(t *testing.T) {
 		t.Fatal("SaveHistory вернул false")
 	}
 
-	s.fileMu.Lock()
+	s.settings.fileMu.Lock()
 	settings := s.readPlainSettingsLocked()
-	s.fileMu.Unlock()
+	s.settings.fileMu.Unlock()
 
 	raw, err := json.Marshal(settings)
 	if err != nil {

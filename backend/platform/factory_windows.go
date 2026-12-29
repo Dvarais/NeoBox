@@ -8,7 +8,6 @@ import (
 
 type windowsPlatform struct {
 	paths      windows.PathManager
-	security   windows.SecurityManager
 	firewall   windows.FirewallManager
 	proxy      windows.ProxyManager
 	privileges windows.PrivilegeManager
@@ -19,7 +18,6 @@ type windowsPlatform struct {
 }
 
 func (p *windowsPlatform) Paths() PathManager           { return &p.paths }
-func (p *windowsPlatform) Security() SecurityManager     { return &p.security }
 func (p *windowsPlatform) Firewall() FirewallManager     { return &p.firewall }
 func (p *windowsPlatform) Proxy() ProxyManager           { return &p.proxy }
 func (p *windowsPlatform) Privileges() PrivilegeManager { return &p.privileges }
@@ -49,5 +47,7 @@ func (a *windowsProcessAdapter) GetRunningProcesses() ([]ProcessInfo, error) {
 }
 
 func init() {
-	SetCurrent(&windowsPlatform{})
+	p := &windowsPlatform{}
+	p.proxy.SetUserDataDir(p.paths.UserDataDir())
+	SetCurrent(p)
 }

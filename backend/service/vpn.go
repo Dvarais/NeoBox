@@ -1,16 +1,11 @@
 package service
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
-	"math"
 	"net"
 	"net/http"
-	"net/url"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -33,14 +28,23 @@ import (
 // traffic totals start from zero. The watchdog reconnects through startCore
 // instead — see there.
 func (s *AppService) StartXray(link string, settingsJSON string, useSystemProxy bool) map[string]interface{} {
-	// [INTERNET SEARCH PATTERN]:
 	// Atomic CAS transition Disconnected -> Connecting.
 	// Reject concurrent attempts or re-entrancy from rapid UI clicks.
 	if !s.casVPNState(VPNStateDisconnected, VPNStateConnecting) {
-		current := s.GetVPNState()
+		current := s.getVPNState()
 		return map[string]interface{}{
 			"success": false,
 			"error":   fmt.Sprintf("cannot start VPN: already %s", current),
+		}
+	}
+
+	s.acquireLifecycle()
+	defer s.releaseLifecycle()
+
+	if s.getVPNState() != VPNStateConnecting {
+		return map[string]interface{}{
+			"success": false,
+			"error":   "connection aborted: disconnect requested during startup",
 		}
 	}
 
@@ -49,17 +53,31 @@ func (s *AppService) StartXray(link string, settingsJSON string, useSystemProxy 
 		// Only transition to Connected if we were not cancelled/disconnected while startCore was running.
 		if !s.casVPNState(VPNStateConnecting, VPNStateConnected) {
 			// A disconnect was requested concurrently while startCore was finishing. Clean up all resources immediately.
-			_ = s.teardownVpnCore(true, true)
+			if err := s.teardownVpnCore(true, true); err != nil {
+				s.logWarn("vpn", "teardown after aborted start failed: %v", err)
+			}
 			return map[string]interface{}{
 				"success": false,
 				"error":   "connection aborted: disconnect requested during startup",
 			}
 		}
+		// Start watchdog only after session transitions to Connected.
+		s.startWatchdog(link, useSystemProxy)
 	} else {
 		// Startup failed: transition back to Disconnected so the user can retry.
 		s.casVPNState(VPNStateConnecting, VPNStateDisconnected)
 	}
 	return res
+}
+
+func (s *AppService) core() coreController {
+	if s.testCore != nil {
+		return s.testCore
+	}
+	if s.coreManager != nil {
+		return s.coreManager
+	}
+	return nil
 }
 
 // startCore is StartXray with the one decision the watchdog needs to make
@@ -133,9 +151,9 @@ func (s *AppService) startCore(link string, _ string, useSystemProxy bool, newSe
 		response["error"] = i18n.T(i18n.ErrSecretGeneration, err)
 		return response
 	}
-	s.stateMu.Lock()
-	s.clashSecret = secret
-	s.stateMu.Unlock()
+	s.vpn.stateMu.Lock()
+	s.vpn.clashSecret = secret
+	s.vpn.stateMu.Unlock()
 
 	cachePath := filepath.Join(s.userDataDir, "cache.db")
 	config, err := core.GenerateConfigWithCandidates(candidates, outbound, settings, useSystemProxy, cachePath, secret)
@@ -162,9 +180,9 @@ func (s *AppService) startCore(link string, _ string, useSystemProxy bool, newSe
 		// emitSafe re-reads wailsCtx under its own lock on every send, so the
 		// streamer never captures a context that SetContext may replace.
 		ls := newLogStreamer(s.emitSafe, s.isWindowVisible)
-		s.stateMu.Lock()
-		s.logStream = ls
-		s.stateMu.Unlock()
+		s.vpn.stateMu.Lock()
+		s.vpn.logStream = ls
+		s.vpn.stateMu.Unlock()
 		logWriter = ls
 	}
 
@@ -174,7 +192,13 @@ func (s *AppService) startCore(link string, _ string, useSystemProxy bool, newSe
 		s.resetSessionTraffic()
 	}
 
-	if err := s.coreManager.Start(string(configBytes), logWriter); err != nil {
+	coreCtrl := s.core()
+	if coreCtrl == nil {
+		s.stopLogStream()
+		response["error"] = i18n.T(i18n.ErrStartCore, fmt.Errorf("core manager is not initialized"))
+		return response
+	}
+	if err := coreCtrl.Start(string(configBytes), logWriter); err != nil {
 		// The streamer was already running to catch startup output; wind it
 		// down so a failed attempt does not leave its goroutine behind.
 		s.stopLogStream()
@@ -195,14 +219,12 @@ func (s *AppService) startCore(link string, _ string, useSystemProxy bool, newSe
 	// says leaks are impossible while nothing is actually blocking them. So a
 	// failure here aborts the connection instead of being discarded.
 	if settings.KillSwitch {
-		// Ask ServerEndpoint rather than reading outbound["server"]: a WireGuard
-		// endpoint has no such field — its address lives in the first peer — so
-		// the direct read handed the Kill Switch an empty host, which it rightly
-		// refused to arm on. Every WireGuard node was unconnectable as a result.
-		serverHost, _ := core.ServerEndpoint(outbound)
-		if err := s.enableKillSwitch(serverHost); err != nil {
-			fmt.Printf("[killswitch] failed to arm: %v\n", err)
-			_ = s.coreManager.Stop()
+		serverHosts := killSwitchTargetHosts(link, outbound, candidates)
+		if err := s.enableKillSwitch(serverHosts); err != nil {
+			s.logError("killswitch", "failed to arm: %v", err)
+			if stopErr := coreCtrl.Stop(); stopErr != nil {
+				s.logWarn("vpn", "core stop after killswitch failure failed: %v", stopErr)
+			}
 			s.stopLogStream()
 			s.disableKillSwitch()
 			response["error"] = i18n.T(i18n.ErrKillSwitchFailed, err)
@@ -212,39 +234,38 @@ func (s *AppService) startCore(link string, _ string, useSystemProxy bool, newSe
 
 	// 5. Update system proxy registry settings if requested (and not in TUN mode)
 	if useSystemProxy && !settings.TunMode {
-		s.SetSystemProxy(true)
+		s.setSystemProxy(true)
 	} else {
-		s.SetSystemProxy(false)
+		s.setSystemProxy(false)
 	}
 
 	// Start background traffic monitoring and record active selector mappings
-	s.stateMu.Lock()
-	s.serverLinkToTag = linkToTag
-	s.activeServerLink = link
-	if s.cancelMonitor != nil {
-		s.cancelMonitor()
+	s.vpn.stateMu.Lock()
+	s.vpn.serverLinkToTag = linkToTag
+	s.vpn.activeServerLink = link
+	if s.vpn.cancelMonitor != nil {
+		s.vpn.cancelMonitor()
 	}
 	monitorCtx, cancel := context.WithCancel(context.Background())
-	s.cancelMonitor = cancel
-	s.stateMu.Unlock()
+	s.vpn.cancelMonitor = cancel
+	s.vpn.stateMu.Unlock()
 	// Каждый монитор подключается к своему ядру впервые — иначе он объявил бы
 	// «поток восстановлен» на обычном первом подключении.
-	s.trafficStreamOpened.Store(false)
+	s.vpn.trafficStreamOpened.Store(false)
 	go s.startTrafficMonitor(monitorCtx)
 
 	s.setTrayConnected(true, parseServerNameFromLink(link))
 	// Notify user via Windows toast when connected (window may be hidden in tray)
 	go sendToast(i18n.T(i18n.ToastConnectedTitle), i18n.T(i18n.ToastConnectedBody, parseServerNameFromLink(link)))
 
-	// Start watchdog — auto-reconnect if tunnel drops
-	go s.startWatchdog(link, useSystemProxy)
-
 	// Tell the UI the session is up. It used to infer this by matching
 	// "sing-box started" in the log stream, which tied the connected state to
 	// the core's log level — and to the UI receiving a line it does not
 	// otherwise need. Every start path (including the watchdog's reconnect)
 	// comes through here, so this is both the earlier and the surer signal.
-	_ = platform.Current().DNS().FlushCache()
+	if err := platform.Current().DNS().FlushCache(); err != nil {
+		s.logWarn("dns", "flush cache after start failed: %v", err)
+	}
 	s.emitSafe("xray-started", nil)
 
 	response["success"] = true
@@ -256,23 +277,21 @@ func (s *AppService) startCore(link string, _ string, useSystemProxy bool, newSe
 func (s *AppService) teardownVpnCore(clearSystemProxy, clearKillSwitch bool) error {
 	s.stopWatchdog()
 	if clearSystemProxy {
-		s.SetSystemProxy(false)
+		s.setSystemProxy(false)
 	}
 	if clearKillSwitch {
 		s.disableKillSwitch()
 	}
-	s.stateMu.Lock()
-	s.serverLinkToTag = nil
-	s.activeServerLink = ""
-	if s.cancelMonitor != nil {
-		s.cancelMonitor()
-		s.cancelMonitor = nil
-	}
-	s.stateMu.Unlock()
+	s.clearSessionState()
 
-	err := s.coreManager.Stop()
+	var err error
+	if c := s.core(); c != nil {
+		err = c.Stop()
+	}
 	s.stopLogStream()
-	_ = platform.Current().DNS().FlushCache()
+	if dnsErr := platform.Current().DNS().FlushCache(); dnsErr != nil {
+		s.logWarn("dns", "flush cache after teardown failed: %v", dnsErr)
+	}
 	if clearSystemProxy && clearKillSwitch {
 		s.setTrayConnected(false, "")
 	}
@@ -289,7 +308,7 @@ func (s *AppService) StopXray() map[string]interface{} {
 	// Atomic CAS loop guarantees thread-safe transition to Disconnecting
 	// and idempotency across rapid repeated clicks or concurrent stop triggers.
 	for {
-		current := s.GetVPNState()
+		current := s.getVPNState()
 		switch current {
 		case VPNStateDisconnected:
 			// Already disconnected: return idempotent success without redundant teardown.
@@ -310,6 +329,8 @@ func (s *AppService) StopXray() map[string]interface{} {
 	}
 
 executeTeardown:
+	s.acquireLifecycle()
+	defer s.releaseLifecycle()
 	defer s.setVPNState(VPNStateDisconnected)
 
 	if err := s.teardownVpnCore(true, true); err != nil {
@@ -328,8 +349,11 @@ executeTeardown:
 // Unlike calling StopXray + StartXray separately, this preserves the proxy backup
 // state so the user's original proxy settings are correctly restored on final disconnect.
 func (s *AppService) RestartXray(link string, settingsJSON string, useSystemProxy bool) map[string]interface{} {
+	s.acquireLifecycle()
+	defer s.releaseLifecycle()
+
 	for {
-		current := s.GetVPNState()
+		current := s.getVPNState()
 		if current == VPNStateDisconnecting || current == VPNStateConnecting || current == VPNStateReconnecting {
 			return map[string]interface{}{
 				"success": false,
@@ -341,202 +365,37 @@ func (s *AppService) RestartXray(link string, settingsJSON string, useSystemProx
 		}
 	}
 
+	if s.getVPNState() != VPNStateReconnecting {
+		return map[string]interface{}{
+			"success": false,
+			"error":   "restart aborted: disconnect requested",
+		}
+	}
+
 	// Stop watchdog, core and monitor without clearing system proxy or kill switch
-	_ = s.teardownVpnCore(false, false)
+	if err := s.teardownVpnCore(false, false); err != nil {
+		s.logWarn("vpn", "teardown before restart failed: %v", err)
+	}
 
 	// Start fresh session directly while holding Reconnecting state
 	res := s.startCore(link, settingsJSON, useSystemProxy, true)
 	if ok, _ := res["success"].(bool); ok {
 		if !s.casVPNState(VPNStateReconnecting, VPNStateConnected) {
 			// Disconnect was requested during restart
-			_ = s.teardownVpnCore(true, true)
+			if err := s.teardownVpnCore(true, true); err != nil {
+				s.logWarn("vpn", "teardown after aborted restart failed: %v", err)
+			}
 			return map[string]interface{}{
 				"success": false,
 				"error":   "restart aborted: disconnect requested",
 			}
 		}
+		s.startWatchdog(link, useSystemProxy)
 	} else {
 		// Restart failed: transition back to Disconnected
 		s.casVPNState(VPNStateReconnecting, VPNStateDisconnected)
 	}
 	return res
-}
-
-// PingServer measures genuine round-trip latency to a proxy node by testing
-// end-to-end HTTP 204 connectivity through the proxy protocol.
-// When the VPN is connected, it uses the fast-path Clash API /proxies/{tag}/delay
-// on the running core with zero CPU/RAM overhead; otherwise it falls back to
-// the standalone ephemeral core with worker pool concurrency limiting.
-func (s *AppService) PingServer(link string) int {
-	trimmed := strings.TrimSpace(link)
-	if trimmed == "" {
-		return -1
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-	defer cancel()
-
-	// Fast path: if VPN is connected and node tag is registered in the Clash API selector
-	if s.GetVPNState() == VPNStateConnected {
-		s.stateMu.Lock()
-		clashAddr := core.ClashAPIAddr
-		if s.clashAddr != "" {
-			clashAddr = s.clashAddr
-		}
-		secret := s.clashSecret
-		targetTag, found := s.serverLinkToTag[trimmed]
-		s.stateMu.Unlock()
-
-		if found && targetTag != "" {
-			path := fmt.Sprintf("/proxies/%s/delay?url=%s&timeout=3500", url.PathEscape(targetTag), url.QueryEscape(core.DefaultDelayTestURL))
-			respBytes, err := fetchClash(ctx, http.MethodGet, clashAddr, path, secret)
-			if err == nil {
-				var result struct {
-					Delay int `json:"delay"`
-				}
-				if json.Unmarshal(respBytes, &result) == nil && result.Delay > 0 {
-					return result.Delay
-				}
-			}
-			// When registered in the running core's selector and Clash API returned error or timeout,
-			// the node is genuinely unreachable. Avoid spinning up an ephemeral instance with the remaining context.
-			return -1
-		}
-	}
-
-	// Fallback path: standalone ephemeral sing-box instance with semaphore rate-limiting
-	delay, err := core.MeasureProxyDelay(ctx, trimmed, "")
-	if err == nil && delay >= 0 {
-		return delay
-	}
-	return -1
-}
-
-// MeasureActiveConnectionSpeed downloads the speedtest payload through the currently active VPN tunnel
-// via local HTTP proxy (127.0.0.1:10808) with zero extra process overhead.
-func (s *AppService) MeasureActiveConnectionSpeed(ctx context.Context, testURL string, byteCount int64) (float64, error) {
-	if testURL == "" {
-		testURL = core.DefaultSpeedTestURL
-	}
-	proxyURL, err := url.Parse("http://" + core.ProxyListenAddr)
-	if err != nil {
-		return 0, err
-	}
-
-	transport := &http.Transport{
-		Proxy:             http.ProxyURL(proxyURL),
-		DisableKeepAlives: true,
-	}
-	defer transport.CloseIdleConnections()
-
-	client := &http.Client{
-		Transport: transport,
-		Timeout:   20 * time.Second,
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, testURL, nil)
-	if err != nil {
-		return 0, err
-	}
-	req.Header.Set("User-Agent", core.GetRandomUserAgent())
-
-	start := time.Now()
-	resp, err := client.Do(req)
-	if err != nil {
-		return 0, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
-		return 0, fmt.Errorf("speedtest endpoint returned HTTP %d", resp.StatusCode)
-	}
-
-	var src io.Reader = resp.Body
-	if byteCount > 0 {
-		src = io.LimitReader(resp.Body, byteCount)
-	}
-	totalRead, err := io.Copy(io.Discard, src)
-	if err != nil {
-		return 0, err
-	}
-
-	elapsed := time.Since(start)
-	if totalRead == 0 {
-		return 0, fmt.Errorf("no bytes transferred during speedtest")
-	}
-	if elapsed < 10*time.Millisecond {
-		elapsed = 10 * time.Millisecond
-	}
-
-	mbps := (float64(totalRead) * 8.0) / (elapsed.Seconds() * 1_000_000.0)
-	return mbps, nil
-}
-
-// ServerSpeedPayload represents the typed Wails response for TestServerSpeed,
-// matching frontend ServerSpeedResult in frontend/modules/api.ts.
-type ServerSpeedPayload struct {
-	Success bool    `json:"success"`
-	Mbps    float64 `json:"mbps,omitempty"`
-	Speed   float64 `json:"speed,omitempty"`
-	Error   string  `json:"error,omitempty"`
-}
-
-// TestServerSpeed tests the effective downstream throughput in Mbps of a proxy server.
-// If the VPN is active and testing the current server, it downloads through the live tunnel.
-// Otherwise, it spins up an ephemeral core instance to measure throughput before connecting.
-func (s *AppService) TestServerSpeed(link string) ServerSpeedPayload {
-	trimmedLink := strings.TrimSpace(link)
-	if trimmedLink == "" {
-		s.stateMu.Lock()
-		trimmedLink = s.activeServerLink
-		s.stateMu.Unlock()
-	}
-	if trimmedLink == "" {
-		return ServerSpeedPayload{
-			Success: false,
-			Error:   "no server specified",
-		}
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
-	defer cancel()
-
-	s.stateMu.Lock()
-	activeLink := s.activeServerLink
-	s.stateMu.Unlock()
-	vpnConnected := s.GetVPNState() == VPNStateConnected
-
-	if trimmedLink == core.AutoServerLink && !vpnConnected {
-		return ServerSpeedPayload{
-			Success: false,
-			Error:   "speed test in auto mode requires an active connection",
-		}
-	}
-
-	var mbps float64
-	var err error
-
-	// If VPN is connected and testing the currently active server (or in Auto mode)
-	if vpnConnected && (trimmedLink == activeLink || trimmedLink == core.AutoServerLink) {
-		mbps, err = s.MeasureActiveConnectionSpeed(ctx, "", 5_000_000)
-	} else {
-		// Testing a disconnected or non-active server
-		mbps, err = core.MeasureProxySpeed(ctx, trimmedLink, "", 5_000_000)
-	}
-
-	if err != nil {
-		return ServerSpeedPayload{
-			Success: false,
-			Error:   err.Error(),
-		}
-	}
-
-	roundedMbps := math.Round(mbps*10) / 10
-	return ServerSpeedPayload{
-		Success: true,
-		Mbps:    roundedMbps,
-		Speed:   roundedMbps,
-	}
 }
 
 // CheckTunStatus checks if the "tun-neobox" network interface is active and up.
@@ -578,7 +437,7 @@ const (
 func (s *AppService) startTrafficMonitor(ctx context.Context) {
 	defer func() {
 		if r := recover(); r != nil {
-			fmt.Fprintf(os.Stderr, "[vpn] recovered panic in startTrafficMonitor: %v\n", r)
+			s.logError("vpn", "recovered panic in startTrafficMonitor: %v", r)
 		}
 	}()
 
@@ -619,14 +478,10 @@ func (s *AppService) startTrafficMonitor(ctx context.Context) {
 // streamTraffic runs one connection to the /traffic endpoint and returns when
 // it ends — because the session was cancelled, or because it broke.
 func (s *AppService) streamTraffic(ctx context.Context) error {
-	// Snapshot the current session secret and clash address (protected by stateMu)
-	s.stateMu.Lock()
-	clashAddr := core.ClashAPIAddr
-	if s.clashAddr != "" {
-		clashAddr = s.clashAddr
-	}
-	secret := s.clashSecret
-	s.stateMu.Unlock()
+	clashAddr := s.clashAddress()
+	s.vpn.stateMu.Lock()
+	secret := s.vpn.clashSecret
+	s.vpn.stateMu.Unlock()
 
 	client := &http.Client{Timeout: 0} // infinite timeout for stream
 	req, err := http.NewRequestWithContext(ctx, "GET", "http://"+clashAddr+"/traffic", nil)
@@ -650,7 +505,7 @@ func (s *AppService) streamTraffic(ctx context.Context) error {
 	// Сюда доходят только когда поток действительно открыт. Если это не первое
 	// подключение за сессию, о восстановлении сообщаем: пользователь уже видел
 	// предупреждение выше и вправе узнать, чем дело кончилось.
-	if reconnected := s.trafficStreamOpened.Swap(true); reconnected {
+	if reconnected := s.vpn.trafficStreamOpened.Swap(true); reconnected {
 		s.logNotice("INFO", "traffic stream restored")
 	}
 
@@ -698,319 +553,10 @@ func (s *AppService) streamTraffic(ctx context.Context) error {
 	}
 }
 
-// FlushDNS flushes the OS-level local DNS resolver cache.
-func (s *AppService) FlushDNS() (bool, error) {
+// flushDNS flushes the OS-level local DNS resolver cache.
+func (s *AppService) flushDNS() (bool, error) {
 	if err := platform.Current().DNS().FlushCache(); err != nil {
 		return false, err
 	}
 	return true, nil
-}
-
-// buildCandidates collects valid non-wireguard proxy candidates from subscriptions,
-// assigns unique outbound tags, and builds the link-to-tag mapping for the Clash API selector.
-// When activeOutbound is nil (e.g. for Auto mode), all valid subscription proxies are collected.
-func (s *AppService) buildCandidates(activeLink string, activeOutbound map[string]interface{}) ([]map[string]interface{}, map[string]string) {
-	linkToTag := make(map[string]string)
-	trimmedActive := strings.TrimSpace(activeLink)
-	var activeTag string
-	var activeType string
-	if activeOutbound != nil {
-		activeType, _ = activeOutbound["type"].(string)
-		activeTag, _ = activeOutbound["tag"].(string)
-		if activeTag == "" {
-			activeTag = parseServerNameFromLink(trimmedActive)
-			if activeTag == "" {
-				activeTag = "proxy"
-			}
-			activeOutbound["tag"] = activeTag
-		}
-		linkToTag[trimmedActive] = activeTag
-
-		// WireGuard is defined as an endpoint in sing-box, not an outbound.
-		// Endpoints cannot be placed inside a selector outbound group.
-		if activeType == "wireguard" {
-			return []map[string]interface{}{activeOutbound}, linkToTag
-		}
-	}
-
-	s.fileMu.Lock()
-	data := s.readSubscriptionsLocked()
-	s.fileMu.Unlock()
-
-	var subs []Subscription
-	if data != nil {
-		if err := json.Unmarshal(data, &subs); err != nil {
-			fmt.Printf("[vpn] warning: buildCandidates failed to unmarshal subscriptions: %v\n", err)
-		}
-	}
-
-	totalEstimated := 1
-	for _, sub := range subs {
-		totalEstimated += len(sub.Links)
-	}
-
-	usedTags := make(map[string]bool, totalEstimated)
-	seenLinks := make(map[string]bool, totalEstimated)
-	candidates := make([]map[string]interface{}, 0, totalEstimated)
-
-	if activeOutbound != nil {
-		usedTags[activeTag] = true
-		seenLinks[trimmedActive] = true
-		candidates = append(candidates, activeOutbound)
-	}
-
-	for _, sub := range subs {
-		for _, rawLink := range sub.Links {
-			lnk := strings.TrimSpace(rawLink)
-			if lnk == "" || seenLinks[lnk] || lnk == core.AutoServerLink {
-				continue
-			}
-			seenLinks[lnk] = true
-
-			candOut, err := core.ParseProxyLink(lnk)
-			if err != nil {
-				continue
-			}
-			cType, _ := candOut["type"].(string)
-			if cType == "wireguard" {
-				continue
-			}
-
-			cTag, _ := candOut["tag"].(string)
-			if cTag == "" {
-				cTag = parseServerNameFromLink(lnk)
-			}
-			if cTag == "" {
-				cTag = "proxy"
-			}
-			uniqueTag := cTag
-			counter := 2
-			for usedTags[uniqueTag] {
-				uniqueTag = fmt.Sprintf("%s-%d", cTag, counter)
-				counter++
-			}
-			usedTags[uniqueTag] = true
-			candOut["tag"] = uniqueTag
-			linkToTag[lnk] = uniqueTag
-			candidates = append(candidates, candOut)
-		}
-	}
-
-	if len(candidates) >= 2 {
-		linkToTag[core.AutoServerLink] = core.OutboundAutoTag
-	}
-
-	return candidates, linkToTag
-}
-
-// switchSelectorTag issues a PUT /proxies/proxy-out request to sing-box Clash API
-// to switch active outbound to targetTag with zero-downtime.
-func (s *AppService) switchSelectorTag(ctx context.Context, addr, secret, targetTag string) error {
-	payload, err := json.Marshal(map[string]string{"name": targetTag})
-	if err != nil {
-		return err
-	}
-	_, err = fetchClashWithBody(ctx, http.MethodPut, addr, "/proxies/"+core.OutboundSelectorTag, secret, bytes.NewReader(payload))
-	return err
-}
-
-// SwitchServer performs zero-downtime hot-switching to the specified proxy server link
-// via sing-box's Clash API selector without restarting TUN interface, dropping sockets,
-// or experiencing 3-second downtime.
-//
-// If the VPN is not connected, the target node is WireGuard, or the node was not
-// in the selector candidates, it reports fallbackRequired: true so the caller can
-// cleanly fall back to RestartXray.
-func (s *AppService) SwitchServer(link string) map[string]interface{} {
-	trimmedLink := strings.TrimSpace(link)
-	if trimmedLink == "" {
-		return map[string]interface{}{
-			"success":          false,
-			"hotSwitched":      false,
-			"fallbackRequired": false,
-			"error":            "empty proxy link",
-		}
-	}
-
-	if s.GetVPNState() != VPNStateConnected {
-		return map[string]interface{}{
-			"success":          false,
-			"hotSwitched":      false,
-			"fallbackRequired": true,
-			"error":            "vpn is not connected",
-		}
-	}
-
-	s.stateMu.Lock()
-	activeLink := s.activeServerLink
-	secret := s.clashSecret
-	targetTag, found := s.serverLinkToTag[trimmedLink]
-	oldTag := s.serverLinkToTag[activeLink]
-	s.stateMu.Unlock()
-
-	// Already active on this exact server
-	if activeLink == trimmedLink {
-		return map[string]interface{}{
-			"success":       true,
-			"hotSwitched":   true,
-			"alreadyActive": true,
-		}
-	}
-
-	// If node is not found in selector mapping (e.g. WireGuard, or node added after startCore)
-	if !found || targetTag == "" {
-		return map[string]interface{}{
-			"success":          false,
-			"hotSwitched":      false,
-			"fallbackRequired": true,
-			"error":            "node is not in selector group",
-		}
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), clashRequestTimeout)
-	defer cancel()
-
-	clashAddr := core.ClashAPIAddr
-	s.stateMu.Lock()
-	if s.clashAddr != "" {
-		clashAddr = s.clashAddr
-	}
-	s.stateMu.Unlock()
-
-	if err := s.switchSelectorTag(ctx, clashAddr, secret, targetTag); err != nil {
-		return map[string]interface{}{
-			"success":          false,
-			"hotSwitched":      false,
-			"fallbackRequired": true,
-			"error":            fmt.Sprintf("clash api selector switch failed: %v", err),
-		}
-	}
-
-	// Update Windows Firewall Kill Switch if active (after core outbound switch succeeds)
-	var settings core.Settings
-	if err := json.Unmarshal([]byte(s.GetSettings()), &settings); err == nil && settings.KillSwitch {
-		if trimmedLink != core.AutoServerLink {
-			targetOutbound, err := core.ParseProxyLink(trimmedLink)
-			if err != nil {
-				// Rollback selector if parsing fails
-				if oldTag != "" {
-					_ = s.switchSelectorTag(ctx, clashAddr, secret, oldTag)
-				}
-				return map[string]interface{}{
-					"success":          false,
-					"hotSwitched":      false,
-					"fallbackRequired": true,
-					"error":            fmt.Sprintf("failed to parse target link for killswitch: %v", err),
-				}
-			}
-			newServerHost, _ := core.ServerEndpoint(targetOutbound)
-			if err := s.enableKillSwitch(newServerHost); err != nil {
-				// Rollback selector if firewall update fails
-				if oldTag != "" {
-					_ = s.switchSelectorTag(ctx, clashAddr, secret, oldTag)
-				}
-				return map[string]interface{}{
-					"success":          false,
-					"hotSwitched":      false,
-					"fallbackRequired": true,
-					"error":            fmt.Sprintf("failed to update killswitch firewall rule: %v", err),
-				}
-			}
-		}
-	}
-
-	// Hot-switch succeeded: update internal state
-	s.stateMu.Lock()
-	s.activeServerLink = trimmedLink
-	s.stateMu.Unlock()
-
-	// Sever any existing keep-alive connections on the previous outbound so all
-	// traffic and IP checks immediately route through the new node.
-	_, _ = fetchClash(ctx, http.MethodDelete, clashAddr, "/connections", secret)
-
-	// Keep watchdog synchronized so it probes the newly active node
-	s.watchdogMu.Lock()
-	s.watchdogLink = trimmedLink
-	s.watchdogMu.Unlock()
-
-	// Persist lastSelectedServer to state.json
-	s.fileMu.Lock()
-	secrets := s.readSecretSettingsLocked()
-	secrets["lastSelectedServer"] = trimmedLink
-	if err := s.writeSecretSettingsLocked(secrets); err != nil {
-		fmt.Printf("[vpn] warning: failed to persist lastSelectedServer: %v\n", err)
-	}
-	s.fileMu.Unlock()
-
-	// Update tray icon & tooltip with new server name
-	srvName := parseServerNameFromLink(trimmedLink)
-	s.setTrayConnected(true, srvName)
-
-	// Flush local OS DNS cache
-	_ = platform.Current().DNS().FlushCache()
-
-	// Notify frontend
-	s.emitSafe("server-switched", map[string]interface{}{
-		"link": trimmedLink,
-		"name": srvName,
-	})
-
-	return map[string]interface{}{
-		"success":     true,
-		"hotSwitched": true,
-	}
-}
-
-// GetAutoSelectedNode queries Clash API GET /proxies/auto-out to report which proxy node
-// sing-box's urltest group has currently selected based on lowest latency.
-func (s *AppService) GetAutoSelectedNode() map[string]interface{} {
-	if s.GetVPNState() != VPNStateConnected {
-		return map[string]interface{}{
-			"node":    "",
-			"running": false,
-			"isAuto":  false,
-		}
-	}
-
-	s.stateMu.Lock()
-	clashAddr := core.ClashAPIAddr
-	if s.clashAddr != "" {
-		clashAddr = s.clashAddr
-	}
-	secret := s.clashSecret
-	activeLink := s.activeServerLink
-	s.stateMu.Unlock()
-
-	ctx, cancel := context.WithTimeout(context.Background(), clashRequestTimeout)
-	defer cancel()
-
-	respBytes, err := fetchClash(ctx, http.MethodGet, clashAddr, "/proxies/"+core.OutboundAutoTag, secret)
-	if err != nil {
-		return map[string]interface{}{
-			"node":    "",
-			"running": true,
-			"isAuto":  activeLink == core.AutoServerLink,
-			"error":   err.Error(),
-		}
-	}
-
-	var data struct {
-		Name string `json:"name"`
-		Type string `json:"type"`
-		Now  string `json:"now"`
-	}
-	if err := json.Unmarshal(respBytes, &data); err != nil {
-		return map[string]interface{}{
-			"node":    "",
-			"running": true,
-			"isAuto":  activeLink == core.AutoServerLink,
-			"error":   err.Error(),
-		}
-	}
-
-	return map[string]interface{}{
-		"node":    data.Now,
-		"running": true,
-		"isAuto":  activeLink == core.AutoServerLink,
-	}
 }

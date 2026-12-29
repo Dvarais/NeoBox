@@ -1,11 +1,11 @@
 package service
 
 import (
-	"fmt"
 	"os"
 	"path/filepath"
 	"time"
 
+	"NeoBox/backend/platform"
 	"NeoBox/backend/security"
 	"NeoBox/backend/storage"
 )
@@ -23,15 +23,31 @@ func (s *AppService) killSwitchMarkerPath() string {
 	return filepath.Join(s.userDataDir, "killswitch.active")
 }
 
+func enableKillSwitchViaPlatform(serverHost string) error {
+	if p := platform.Current(); p != nil && p.Firewall() != nil {
+		return p.Firewall().EnableKillSwitch(serverHost)
+	}
+	return security.EnableKillSwitch(serverHost)
+}
+
+func disableKillSwitchViaPlatform() error {
+	if p := platform.Current(); p != nil && p.Firewall() != nil {
+		return p.Firewall().DisableKillSwitch()
+	}
+	return security.DisableKillSwitch()
+}
+
+var enableKillSwitchFunc = enableKillSwitchViaPlatform
+
 // enableKillSwitch arms the kill switch and records that it is armed.
 func (s *AppService) enableKillSwitch(serverHost string) error {
-	if err := security.EnableKillSwitch(serverHost); err != nil {
+	if err := enableKillSwitchFunc(serverHost); err != nil {
 		return err
 	}
 	if err := storage.WriteFile(s.killSwitchMarkerPath(), []byte(time.Now().Format(time.RFC3339))); err != nil {
 		// The rules are live but unrecorded: a crash from here on would leave them
 		// behind silently. Not worth refusing the connection over, but say so.
-		fmt.Printf("[killswitch] warning: could not record active state, a crash will not be recoverable: %v\n", err)
+		s.logWarn("killswitch", "could not record active state, a crash will not be recoverable: %v", err)
 	}
 	return nil
 }
@@ -39,8 +55,8 @@ func (s *AppService) enableKillSwitch(serverHost string) error {
 // disableKillSwitch removes the firewall rules and clears the marker. The marker
 // is kept when removal fails, so the next start tries again.
 func (s *AppService) disableKillSwitch() {
-	if err := security.DisableKillSwitch(); err != nil {
-		fmt.Printf("[killswitch] %v\n", err)
+	if err := disableKillSwitchViaPlatform(); err != nil {
+		s.logWarn("killswitch", "%v", err)
 		return
 	}
 	_ = os.Remove(s.killSwitchMarkerPath())
@@ -54,48 +70,29 @@ func (s *AppService) recoverKillSwitch() {
 		return // no marker — previous run cleaned up after itself
 	}
 
-	fmt.Println("[killswitch] rules left over from a previous session — removing")
-	if err := security.DisableKillSwitch(); err != nil {
-		// Deleting firewall rules needs elevation. If NeoBox was elevated when it
-		// crashed and is now started from the Run key (which is not elevated), the
-		// rules cannot be removed and the user stays offline. Keep the marker so
-		// the next start retries, and surface it in diagnostics.
-		fmt.Printf("[killswitch] recovery FAILED, the machine may have no internet access: %v\n", err)
-		// Раньше это оставалось только в crash-логе. Между тем это худшее
-		// состояние продукта: машина без интернета, приложение ещё даже не
-		// подключено, и связать одно с другим пользователю нечем. Запоминаем,
-		// чтобы интерфейс мог сказать об этом вслух.
-		s.stateMu.Lock()
-		s.killSwitchStuck = true
-		s.stateMu.Unlock()
+	s.logInfo("killswitch", "rules left over from a previous session — removing")
+	var err error
+	if p := platform.Current(); p != nil && p.Firewall() != nil {
+		err = p.Firewall().RecoverKillSwitch(s.userDataDir)
+	} else {
+		err = security.DisableKillSwitch()
+	}
+	if err != nil {
+		s.logError("killswitch", "recovery FAILED, the machine may have no internet access: %v", err)
+		s.vpn.stateMu.Lock()
+		s.vpn.killSwitchStuck = true
+		s.vpn.stateMu.Unlock()
 		return
 	}
 	_ = os.Remove(s.killSwitchMarkerPath())
-	fmt.Println("[killswitch] leftover rules removed")
+	s.logInfo("killswitch", "leftover rules removed")
 }
 
-// GetKillSwitchState сообщает, режет ли сейчас сеть сам NeoBox.
-//
-// Нужно это ровно затем, чтобы «интернета нет» не выглядело как поломка
-// провайдера. Правила брандмауэра переживают процесс, который их поставил, и до
-// сих пор единственным следом их существования был файл-маркер, о котором
-// пользователь не знает.
-//
-// Возвращает карту, а не структуру, — так же, как GetConnections и StartXray:
-// биндинги Wails здесь генерируются в Record<string, any>, и заводить ради двух
-// булевых полей отдельную модель значило бы выбиваться из общего порядка.
-//
-//	active — правила установлены; считается по тому же маркеру, которым
-//	         пользуется восстановление при старте;
-//	stuck  — правила остались от прошлого запуска и снять их не удалось.
-//	         Обычно это упавший сеанс с правами администратора и следующий
-//	         запуск без них: машина без сети, и помогает только перезапуск с
-//	         повышением прав.
 func (s *AppService) GetKillSwitchState() map[string]interface{} {
 	_, err := os.Stat(s.killSwitchMarkerPath())
-	s.stateMu.Lock()
-	stuck := s.killSwitchStuck
-	s.stateMu.Unlock()
+	s.vpn.stateMu.Lock()
+	stuck := s.vpn.killSwitchStuck
+	s.vpn.stateMu.Unlock()
 	return map[string]interface{}{
 		"active": err == nil,
 		"stuck":  stuck,

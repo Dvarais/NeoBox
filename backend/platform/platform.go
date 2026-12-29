@@ -5,7 +5,6 @@ import "time"
 // Platform defines the unified interface implemented by each OS.
 type Platform interface {
 	Paths() PathManager
-	Security() SecurityManager
 	Firewall() FirewallManager
 	Proxy() ProxyManager
 	Privileges() PrivilegeManager
@@ -40,25 +39,20 @@ type PathManager interface {
 	ResolvePath(elem ...string) string
 }
 
-// SecurityManager handles secrets and payload encryption at rest.
-type SecurityManager interface {
-	Init(userDataDir string) error
-	Encrypt(plain []byte) ([]byte, error)
-	Decrypt(cipher []byte) ([]byte, error)
-}
-
 // FirewallManager manages VPN leak guard rules.
 type FirewallManager interface {
 	EnableKillSwitch(serverHost string) error
 	DisableKillSwitch() error
-	RecoverKillSwitch(userDataDir string)
+	RecoverKillSwitch(userDataDir string) error
+	RulesPresent() bool
 }
 
 // ProxyManager manages OS-level system proxy settings.
 type ProxyManager interface {
+	SetUserDataDir(dir string)
 	SetSystemProxy(addr string) error
 	RestoreSystemProxy() error
-	RecoverSystemProxy(userDataDir string)
+	RecoverSystemProxy(userDataDir string) error
 }
 
 // PrivilegeManager checks capabilities and elevation.
