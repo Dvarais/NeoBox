@@ -10,6 +10,9 @@ REM ============================================================
 set "_SCRIPT_DIR=%~dp0"
 set "_PRIVATE_KEY="
 
+REM Always work relative to the repository root (safe when launched from another cwd).
+pushd "%_SCRIPT_DIR%"
+
 REM Parse arguments
 :parse_args
 if "%~1"=="" goto :args_done
@@ -54,8 +57,7 @@ echo Building version %_VERSION%
 echo ==========================================
 echo [1/5] Cleaning old build files...
 echo ==========================================
-REM Signatures are removed too. A .sig left over from an earlier version would
-REM otherwise sit next to a new installer it does not match.
+REM Clean old setup files and binary so a stale .sig never sits beside a new build.
 if exist "%_SCRIPT_DIR%NeoBox_Setup_*.exe" del /f /q "%_SCRIPT_DIR%NeoBox_Setup_*.exe"
 if exist "%_SCRIPT_DIR%NeoBox_Setup_*.exe.sig" del /f /q "%_SCRIPT_DIR%NeoBox_Setup_*.exe.sig"
 if exist "%_SCRIPT_DIR%build\bin\NeoBox_Setup_*.exe" del /f /q "%_SCRIPT_DIR%build\bin\NeoBox_Setup_*.exe"
@@ -77,7 +79,9 @@ echo.
 echo ==========================================
 echo [3/5] Compiling Go application...
 echo ==========================================
-wails build -tags "desktop,production,with_utls,with_clash_api,with_quic,with_wireguard,with_gvisor" -o NeoBox.exe
+REM Use pinned Wails CLI v2.17.7 matching go.mod/CI/Linux instead of a potentially
+REM stale global wails.exe (e.g. v2.12.0 fails on Go 1.25+ toolchains).
+go run github.com/wailsapp/wails/v2/cmd/wails@v2.17.7 build -tags "desktop,production,with_utls,with_clash_api,with_quic,with_wireguard,with_gvisor" -o NeoBox.exe
 if %ERRORLEVEL% neq 0 goto :go_failed
 echo Successfully compiled NeoBox.exe to build\bin\
 
@@ -86,12 +90,8 @@ echo.
 echo ==========================================
 echo [3.5/5] Signing NeoBox.exe...
 echo ==========================================
-go run cmd/sign/main.go -key "%_PRIVATE_KEY%" -file "%_SCRIPT_DIR%build\bin\NeoBox.exe"
-if %ERRORLEVEL% neq 0 goto :missing_key
-echo ERROR: --key / -k requires a private key or key file path. 1>&2
-exit /b 1
-
-:sign_failed
+go run "%_SCRIPT_DIR%cmd\sign\main.go" -key "%_PRIVATE_KEY%" -file "%_SCRIPT_DIR%build\bin\NeoBox.exe"
+if %ERRORLEVEL% neq 0 goto :sign_failed
 :skip_sign_exe
 
 echo.
@@ -100,9 +100,15 @@ echo [4/5] Packaging NSIS installer...
 echo ==========================================
 powershell -NoProfile -ExecutionPolicy Bypass -File "%_SCRIPT_DIR%build\windows\fetch_wintun.ps1" -TargetPath "%_SCRIPT_DIR%wintun.dll"
 if %ERRORLEVEL% neq 0 goto :wintun_failed
-if not exist "C:\Program Files (x86)\NSIS\makensis.exe" goto :no_nsis
 
-"C:\Program Files (x86)\NSIS\makensis.exe" /DINFO_PRODUCTVERSION=%_VERSION% /DARG_WAILS_AMD64_BINARY=..\..\bin\NeoBox.exe "%_SCRIPT_DIR%build\windows\installer\project.nsi"
+set "_MAKENSIS=C:\Program Files (x86)\NSIS\makensis.exe"
+if not exist "%_MAKENSIS%" (
+    for /f "delims=" %%m in ('where makensis 2^>nul') do if not defined _MAKENSIS_FOUND set "_MAKENSIS_FOUND=%%m"
+    if defined _MAKENSIS_FOUND set "_MAKENSIS=!_MAKENSIS_FOUND!"
+)
+if not exist "%_MAKENSIS%" goto :no_nsis
+
+"%_MAKENSIS%" /DINFO_PRODUCTVERSION=%_VERSION% /DARG_WAILS_AMD64_BINARY=..\..\bin\NeoBox.exe "%_SCRIPT_DIR%build\windows\installer\project.nsi"
 if %ERRORLEVEL% neq 0 goto :nsis_failed
 
 echo.
@@ -110,8 +116,9 @@ echo ==========================================
 echo [5/5] Finalizing...
 echo ==========================================
 REM Find the generated installer in the root folder (copied by project.nsi finalize)
-for %%f in ("%_SCRIPT_DIR%NeoBox_Setup_v*.exe") do (
-    set "_SETUP_FILE=%%f"
+set "_SETUP_FILE="
+for %%f in ("%_SCRIPT_DIR%NeoBox_Setup_v%_VERSION%.exe") do (
+    if exist "%%~f" set "_SETUP_FILE=%%~f"
 )
 
 if not defined _SETUP_FILE goto :no_setup
@@ -119,53 +126,61 @@ echo Found setup package: %_SETUP_FILE%
 
 if not defined _PRIVATE_KEY goto :skip_sign_setup
 echo Signing setup package...
-go run cmd/sign/main.go -key "%_PRIVATE_KEY%" -file "%_SETUP_FILE%"
-if %ERRORLEVEL% neq 0 goto :missing_key
-echo ERROR: --key / -k requires a private key or key file path. 1>&2
-exit /b 1
-
-:sign_failed
+go run "%_SCRIPT_DIR%cmd\sign\main.go" -key "%_PRIVATE_KEY%" -file "%_SETUP_FILE%"
+if %ERRORLEVEL% neq 0 goto :sign_failed
 :skip_sign_setup
 
 echo.
 echo ============================================================
 echo Build completed successfully!
 echo ============================================================
+goto :cleanup_ok
+
+:cleanup_ok
+popd
 exit /b 0
 
 :frontend_failed
 echo ERROR: Frontend build failed. 1>&2
 popd
+popd
 exit /b 1
 
 :go_failed
 echo ERROR: Go build failed. 1>&2
+popd
 exit /b 1
 
 :no_nsis
-echo ERROR: NSIS makensis.exe not found at C:\Program Files ^(x86^)\NSIS\makensis.exe 1>&2
+echo ERROR: NSIS makensis.exe not found at C:\Program Files ^(x86^)\NSIS\makensis.exe or in PATH. 1>&2
+popd
 exit /b 1
 
 :wintun_failed
 echo ERROR: Failed to fetch or verify wintun.dll. 1>&2
+popd
 exit /b 1
 
 :nsis_failed
 echo ERROR: NSIS packaging failed. 1>&2
+popd
 exit /b 1
 
 :no_setup
-echo ERROR: Setup file not found in root. 1>&2
+echo ERROR: Setup file NeoBox_Setup_v%_VERSION%.exe not found in root. 1>&2
+popd
 exit /b 1
 
 :no_version
 echo ERROR: Could not read productVersion from wails.json. 1>&2
 echo        Without it the installer would be named after whatever stale 1>&2
 echo        version sits in build\windows\installer\wails_tools.nsh. 1>&2
+popd
 exit /b 1
 
 :missing_key
 echo ERROR: --key / -k requires a private key or key file path. 1>&2
+popd
 exit /b 1
 
 :sign_failed
@@ -174,4 +189,5 @@ echo        --key takes the 128-character hex private key printed by 1>&2
 echo        "go run cmd/keygen/main.go", or a path to a file containing it. 1>&2
 echo        Releasing an unsigned build would break the in-app updater, so 1>&2
 echo        the build stops here rather than warning and carrying on. 1>&2
+popd
 exit /b 1
